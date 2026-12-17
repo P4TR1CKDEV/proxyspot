@@ -24,6 +24,91 @@ use windows::{
 };
 
 #[derive(Debug, Clone)]
+pub struct TetheringClientInfo {
+    pub mac: [u8; 6],
+    pub ip: Ipv4Addr,
+    pub hostname: String,
+}
+
+fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
+    let parts: Vec<&str> = s.trim().split(|c| c == ':' || c == '-').collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    for (i, part) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(part, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Queries live connected clients directly from Windows `NetworkOperatorTetheringManager::GetTetheringClients()`.
+pub fn poll_tethering_clients() -> Vec<TetheringClientInfo> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut results = Vec::new();
+        let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
+            return results;
+        };
+        let Ok(manager) = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
+        else {
+            return results;
+        };
+        let Ok(clients) = manager.GetTetheringClients() else {
+            return results;
+        };
+        let count = clients.Size().unwrap_or(0);
+        for i in 0..count {
+            let Ok(client) = clients.GetAt(i) else {
+                continue;
+            };
+            let mac_str = client.MacAddress().map(|h| h.to_string()).unwrap_or_default();
+            let Some(mac) = parse_mac_str(&mac_str) else {
+                continue;
+            };
+
+            let mut ip: Option<Ipv4Addr> = None;
+            let mut hostname: Option<String> = None;
+
+            if let Ok(hosts) = client.HostNames() {
+                let hcount = hosts.Size().unwrap_or(0);
+                for j in 0..hcount {
+                    if let Ok(h) = hosts.GetAt(j) {
+                        let name = h
+                            .DisplayName()
+                            .or_else(|_| h.RawName())
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        if let Ok(parsed_ip) = name.trim().parse::<Ipv4Addr>() {
+                            ip = Some(parsed_ip);
+                        } else if !name.trim().is_empty()
+                            && !name.eq_ignore_ascii_case("unknown")
+                            && hostname.is_none()
+                        {
+                            hostname = Some(name.trim().to_string());
+                        }
+                    }
+                }
+            }
+
+            if let Some(ipv4) = ip {
+                let label = hostname.unwrap_or_else(|| format!("Device-{}", ipv4.octets()[3]));
+                results.push(TetheringClientInfo {
+                    mac,
+                    ip: ipv4,
+                    hostname: label,
+                });
+            }
+        }
+        results
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct StartedApInfo {
     pub interface_name: String,
     pub gateway_ip: Ipv4Addr,

@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 license = "MIT"
 authors = ["ProxySpot Contributors"]
@@ -36,6 +36,8 @@ ureq = { version = "2", features = ["json"] }
 windows = { version = "0.58", features = [
     "Devices_WiFiDirect",
     "Foundation",
+    "Foundation_Collections",
+    "Networking",
     "Networking_Connectivity",
     "Networking_NetworkOperators",
     "Security_Credentials",

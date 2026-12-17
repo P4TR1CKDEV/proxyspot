@@ -1,5 +1,5 @@
 use parking_lot::{Mutex, RwLock};
-use proxyspot_ap::{run_diagnostics, run_self_healer, SoftApController};
+use proxyspot_ap::{poll_tethering_clients, run_diagnostics, run_self_healer, SoftApController};
 use proxyspot_core::{
     detect_windows_system_proxy, AppConfig, DaemonCommand, DaemonResponse, HotspotState,
     ProxyProfile, RoutingConfig, RoutingPolicy, ServiceStatusSnapshot, ShareMode,
@@ -135,8 +135,30 @@ impl HotspotController {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         *self.shutdown_tx.lock() = Some(shutdown_tx);
 
-        // Layer 2a: Embedded DHCPv4 Server (only needed when not managed by Windows TetheringManager)
-        if !ap_info.managed_by_tethering {
+        // Layer 2: Embedded DHCP+DNS (Wi-Fi Direct mode) OR live Windows Tethering client poller
+        if ap_info.managed_by_tethering {
+            let devices_poller = self.devices.clone();
+            let mut poll_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    let clients = tokio::task::spawn_blocking(poll_tethering_clients)
+                        .await
+                        .unwrap_or_default();
+                    let tuples: Vec<([u8; 6], Ipv4Addr, String)> = clients
+                        .into_iter()
+                        .map(|c| (c.mac, c.ip, c.hostname))
+                        .collect();
+                    devices_poller.sync_active_clients(&tuples);
+
+                    tokio::select! {
+                        _ = poll_rx.changed() => {
+                            if *poll_rx.borrow() { break; }
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    }
+                }
+            });
+        } else {
             let dhcp = DhcpServer::new(cfg.hotspot.clone(), self.devices.clone());
             let dhcp_rx = shutdown_rx.clone();
             let err_ref = Arc::clone(&self.last_error);

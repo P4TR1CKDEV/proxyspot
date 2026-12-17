@@ -386,18 +386,16 @@ impl eframe::App for ProxySpotApp {
                 );
                 ui.add_space(16.0);
 
+                let devices_label = if self.status.devices.is_empty() {
+                    "Devices".to_string()
+                } else {
+                    format!("Devices ({})", self.status.devices.len())
+                };
                 let nav_items = [
-                    (NavPage::Dashboard, "Dashboard"),
-                    (NavPage::Proxy, "Proxy & Routing"),
-                    (
-                        NavPage::Devices,
-                        if self.status.devices.is_empty() {
-                            "Devices"
-                        } else {
-                            "Devices (Active)"
-                        },
-                    ),
-                    (NavPage::Settings, "Settings & Updates"),
+                    (NavPage::Dashboard, "Dashboard".to_string()),
+                    (NavPage::Proxy, "Proxy & Routing".to_string()),
+                    (NavPage::Devices, devices_label),
+                    (NavPage::Settings, "Settings & Updates".to_string()),
                 ];
 
                 for (page, label) in nav_items {

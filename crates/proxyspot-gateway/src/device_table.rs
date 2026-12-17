@@ -82,6 +82,46 @@ impl DeviceTable {
         }
     }
 
+    /// Synchronizes the live device table with Windows `GetTetheringClients()`,
+    /// preserving per-device routing policies and traffic counters for connected devices
+    /// while removing devices that have disconnected.
+    pub fn sync_active_clients(&self, active: &[([u8; 6], Ipv4Addr, String)]) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut inner = self.inner.write();
+        let active_ips: std::collections::HashSet<Ipv4Addr> =
+            active.iter().map(|(_, ip, _)| *ip).collect();
+
+        inner.by_ip.retain(|ip, _| active_ips.contains(ip));
+        inner.mac_to_ip.retain(|_, ip| active_ips.contains(ip));
+
+        for (mac, ip, hostname) in active {
+            inner.mac_to_ip.insert(*mac, *ip);
+            let entry = inner.by_ip.entry(*ip).or_insert_with(|| DeviceEntry {
+                info: DeviceInfo {
+                    ip: *ip,
+                    mac: DeviceInfo::format_mac(*mac),
+                    hostname: hostname.clone(),
+                    policy: RoutingPolicy::Proxy,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    rx_bps: 0,
+                    tx_bps: 0,
+                    connected_since_epoch_secs: now,
+                },
+                prev_rx: 0,
+                prev_tx: 0,
+            });
+            entry.info.mac = DeviceInfo::format_mac(*mac);
+            if !hostname.trim().is_empty() {
+                entry.info.hostname = hostname.clone();
+            }
+        }
+    }
+
     pub fn set_policy(&self, ip: Ipv4Addr, policy: RoutingPolicy) -> bool {
         let mut inner = self.inner.write();
         if let Some(entry) = inner.by_ip.get_mut(&ip) {
