@@ -121,42 +121,47 @@ impl HotspotController {
         *self.active_proxy.write() = resolved_proxy.clone();
         *self.routing_cfg.write() = cfg.routing.clone();
 
-        // Layer 1: Start WinRT SoftAP
-        let ap_iface = {
+        // Layer 1: Start SoftAP (TetheringManager primary -> Wi-Fi Direct fallback)
+        let ap_info = {
             let mut ap = self.ap_controller.lock();
             ap.start(&cfg.hotspot).map_err(|e| format!("SoftAP failed: {}", e))?
         };
-        *self.ap_interface_name.write() = Some(ap_iface.clone());
-        info!("Layer 1 SoftAP active on interface '{}'", ap_iface);
+        *self.ap_interface_name.write() = Some(ap_info.interface_name.clone());
+        info!(
+            "Layer 1 SoftAP active on '{}' (gateway={}, tethering_managed={})",
+            ap_info.interface_name, ap_info.gateway_ip, ap_info.managed_by_tethering
+        );
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         *self.shutdown_tx.lock() = Some(shutdown_tx);
 
-        // Layer 2a: Embedded DHCPv4 Server
-        let dhcp = DhcpServer::new(cfg.hotspot.clone(), self.devices.clone());
-        let dhcp_rx = shutdown_rx.clone();
-        let err_ref = Arc::clone(&self.last_error);
-        tokio::spawn(async move {
-            if let Err(e) = dhcp.run(dhcp_rx).await {
-                error!("DHCP server error: {}", e);
-                *err_ref.write() = Some(format!("DHCP server: {}", e));
-            }
-        });
+        // Layer 2a: Embedded DHCPv4 Server (only needed when not managed by Windows TetheringManager)
+        if !ap_info.managed_by_tethering {
+            let dhcp = DhcpServer::new(cfg.hotspot.clone(), self.devices.clone());
+            let dhcp_rx = shutdown_rx.clone();
+            let err_ref = Arc::clone(&self.last_error);
+            tokio::spawn(async move {
+                if let Err(e) = dhcp.run(dhcp_rx).await {
+                    error!("DHCP server error: {}", e);
+                    *err_ref.write() = Some(format!("DHCP server: {}", e));
+                }
+            });
 
-        // Layer 2b: Embedded FakeIP DNS Server
-        let dns = DnsServer::new(
-            cfg.hotspot.gateway_ip,
-            self.fake_ip_pool.clone(),
-            cfg.routing.enable_fake_ip_dns,
-        );
-        let dns_rx = shutdown_rx.clone();
-        let err_ref2 = Arc::clone(&self.last_error);
-        tokio::spawn(async move {
-            if let Err(e) = dns.run(dns_rx).await {
-                error!("DNS server error: {}", e);
-                *err_ref2.write() = Some(format!("DNS server: {}", e));
-            }
-        });
+            // Layer 2b: Embedded FakeIP DNS Server
+            let dns = DnsServer::new(
+                ap_info.gateway_ip,
+                self.fake_ip_pool.clone(),
+                cfg.routing.enable_fake_ip_dns,
+            );
+            let dns_rx = shutdown_rx.clone();
+            let err_ref2 = Arc::clone(&self.last_error);
+            tokio::spawn(async move {
+                if let Err(e) = dns.run(dns_rx).await {
+                    error!("DNS server error: {}", e);
+                    *err_ref2.write() = Some(format!("DNS server: {}", e));
+                }
+            });
+        }
 
         // Layer 3: Wintun + smoltcp Transparent Proxy Engine
         let engine = TransparentProxyEngine::new(

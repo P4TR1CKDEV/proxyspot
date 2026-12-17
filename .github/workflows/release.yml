@@ -19,15 +19,12 @@ jobs:
         include:
           - arch_name: amd64
             target: x86_64-pc-windows-msvc
-            wintun_dir: amd64
             runner: windows-latest
           - arch_name: x86
             target: i686-pc-windows-msvc
-            wintun_dir: x86
             runner: windows-latest
           - arch_name: arm64
             target: aarch64-pc-windows-msvc
-            wintun_dir: arm64
             runner: windows-11-arm
 
     steps:
@@ -42,32 +39,30 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build release binaries (${{ matrix.target }})
+      - name: Build standalone ProxySpot.exe (${{ matrix.target }})
         shell: pwsh
         run: |
-          cargo build --workspace --release --target ${{ matrix.target }}
+          cargo build -p proxyspot-ui --release --target ${{ matrix.target }}
 
-      - name: Package release archive
+      - name: Build ProxySpot-Setup.exe with embedded standalone payload (${{ matrix.target }})
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "v0.1.0" }
-          $stage = "dist\proxyspot-$tag-windows-${{ matrix.arch_name }}"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $uiExe = (Resolve-Path "target\${{ matrix.target }}\release\proxyspot-ui.exe").Path
+          $env:PROXYSPOT_EMBED_EXE = $uiExe
+          cargo build -p proxyspot-setup --release --target ${{ matrix.target }}
 
-          Copy-Item "target\${{ matrix.target }}\release\proxyspot-ui.exe" "$stage\"
-          Copy-Item "target\${{ matrix.target }}\release\proxyspot-daemon.exe" "$stage\"
-          Copy-Item "wintun\bin\${{ matrix.wintun_dir }}\wintun.dll" "$stage\wintun.dll"
-          Copy-Item "README.md" "$stage\"
-          Copy-Item "wintun\LICENSE.txt" "$stage\WINTUN-LICENSE.txt"
+      - name: Stage standalone & setup executables
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\proxyspot-ui.exe" "dist\proxyspot-windows-${{ matrix.arch_name }}.exe"
+          Copy-Item "target\${{ matrix.target }}\release\proxyspot-setup.exe" "dist\ProxySpot-Setup-windows-${{ matrix.arch_name }}.exe"
 
-          $zip = "dist\proxyspot-$tag-windows-${{ matrix.arch_name }}.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-
-      - name: Upload build artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: proxyspot-windows-${{ matrix.arch_name }}
-          path: dist\*.zip
+          path: dist\*.exe
 
   release:
     name: Publish GitHub Release
@@ -85,4 +80,4 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: artifacts/*.zip
+          files: artifacts/*.exe

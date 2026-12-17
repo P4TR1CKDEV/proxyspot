@@ -7,10 +7,11 @@ members = [
     "crates/proxyspot-router",
     "crates/proxyspot-daemon",
     "crates/proxyspot-ui",
+    "crates/proxyspot-setup",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["ProxySpot Contributors"]
@@ -31,9 +32,11 @@ tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tray-icon = "0.19"
+ureq = { version = "2", features = ["json"] }
 windows = { version = "0.58", features = [
     "Devices_WiFiDirect",
     "Foundation",
+    "Networking_Connectivity",
     "Networking_NetworkOperators",
     "Security_Credentials",
     "Win32_Foundation",

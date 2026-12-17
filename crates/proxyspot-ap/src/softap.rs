@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Context, Result};
 use proxyspot_core::HotspotConfig;
+use std::net::Ipv4Addr;
 use tracing::{info, warn};
 
 use crate::healer::{configure_ap_interface, find_wifi_direct_interface_name};
@@ -10,13 +11,33 @@ use windows::{
     Devices::WiFiDirect::{
         WiFiDirectAdvertisementListenStateDiscoverability, WiFiDirectAdvertisementPublisher,
         WiFiDirectAdvertisementPublisherStatus, WiFiDirectConnectionListener,
+        WiFiDirectConnectionRequestedEventArgs,
+    },
+    Foundation::TypedEventHandler,
+    Networking::Connectivity::NetworkInformation,
+    Networking::NetworkOperators::{
+        NetworkOperatorTetheringManager, TetheringOperationStatus, TetheringOperationalState,
     },
     Security::Credentials::PasswordCredential,
 };
 
-/// Direct Windows SoftAP controller using WinRT `WiFiDirectAdvertisementPublisher`.
-/// Bypasses Windows Settings Mobile Hotspot UI and Windows ICS (`SharedAccess`).
+#[derive(Debug, Clone)]
+pub struct StartedApInfo {
+    pub interface_name: String,
+    pub gateway_ip: Ipv4Addr,
+    /// True when Windows TetheringManager is handling the radio + DHCP (192.168.137.x).
+    /// False when Wi-Fi Direct standalone SoftAP is active (uses ProxySpot's embedded DHCP on 10.88.0.1).
+    pub managed_by_tethering: bool,
+}
+
+/// Direct Windows SoftAP controller:
+/// 1. Primary: WinRT `NetworkOperatorTetheringManager` — turns on the real hardware 2.4/5 GHz
+///    WPA2 beacon so every nearby phone/laptop discovers the SSID immediately.
+/// 2. Fallback: WinRT `WiFiDirectAdvertisementPublisher` (Autonomous Group Owner + Legacy AP)
+///    with verified `Started` state and active `ConnectionRequested` handler.
 pub struct SoftApController {
+    #[cfg(target_os = "windows")]
+    tethering_manager: Option<NetworkOperatorTetheringManager>,
     #[cfg(target_os = "windows")]
     publisher: Option<WiFiDirectAdvertisementPublisher>,
     #[cfg(target_os = "windows")]
@@ -25,7 +46,6 @@ pub struct SoftApController {
     active_ssid: Option<String>,
 }
 
-// WiFiDirectAdvertisementPublisher is an agile WinRT object safe to move across threads.
 unsafe impl Send for SoftApController {}
 
 impl Default for SoftApController {
@@ -38,6 +58,8 @@ impl SoftApController {
     pub fn new() -> Self {
         Self {
             #[cfg(target_os = "windows")]
+            tethering_manager: None,
+            #[cfg(target_os = "windows")]
             publisher: None,
             #[cfg(target_os = "windows")]
             _listener: None,
@@ -49,6 +71,11 @@ impl SoftApController {
     pub fn is_running(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
+            if let Some(ref mgr) = self.tethering_manager {
+                if let Ok(state) = mgr.TetheringOperationalState() {
+                    return state == TetheringOperationalState::On;
+                }
+            }
             if let Some(ref pub_handle) = self.publisher {
                 if let Ok(status) = pub_handle.Status() {
                     return status == WiFiDirectAdvertisementPublisherStatus::Started;
@@ -70,9 +97,7 @@ impl SoftApController {
         self.active_ssid.as_deref()
     }
 
-    /// Starts broadcasting the Wi-Fi Direct SoftAP with the configured SSID and passphrase,
-    /// then assigns the static gateway IP (`10.88.0.1/24`) to the virtual adapter.
-    pub fn start(&mut self, cfg: &HotspotConfig) -> Result<String> {
+    pub fn start(&mut self, cfg: &HotspotConfig) -> Result<StartedApInfo> {
         if cfg.ssid.trim().is_empty() {
             return Err(anyhow!("SSID cannot be empty"));
         }
@@ -84,76 +109,19 @@ impl SoftApController {
 
         #[cfg(target_os = "windows")]
         {
-            info!(
-                "Starting WinRT WiFiDirectAdvertisementPublisher for SSID '{}'",
-                cfg.ssid
-            );
-
-            let publisher = WiFiDirectAdvertisementPublisher::new()
-                .context("Failed to create WiFiDirectAdvertisementPublisher")?;
-
-            let advertisement = publisher
-                .Advertisement()
-                .context("Failed to get WiFiDirectAdvertisement")?;
-
-            advertisement
-                .SetIsAutonomousGroupOwnerEnabled(true)
-                .context("Failed to enable Autonomous Group Owner (SoftAP mode)")?;
-
-            advertisement
-                .SetListenStateDiscoverability(
-                    WiFiDirectAdvertisementListenStateDiscoverability::Normal,
-                )
-                .context("Failed to set ListenStateDiscoverability")?;
-
-            let legacy = advertisement
-                .LegacySettings()
-                .context("Failed to access WiFiDirectLegacySettings")?;
-
-            legacy
-                .SetIsEnabled(true)
-                .context("Failed to enable Legacy SoftAP settings")?;
-            legacy
-                .SetSsid(&HSTRING::from(&cfg.ssid))
-                .context("Failed to set SoftAP SSID")?;
-
-            let cred = PasswordCredential::new()
-                .context("Failed to create PasswordCredential")?;
-            cred.SetPassword(&HSTRING::from(&cfg.passphrase))
-                .context("Failed to set passphrase on PasswordCredential")?;
-            legacy
-                .SetPassphrase(&cred)
-                .context("Failed to apply passphrase to LegacySettings")?;
-
-            // Keep a connection listener alive so legacy Wi-Fi clients can associate cleanly.
-            let listener = WiFiDirectConnectionListener::new().ok();
-
-            publisher
-                .Start()
-                .context("Failed to start Wi-Fi Direct SoftAP publisher")?;
-
-            self.publisher = Some(publisher);
-            self._listener = listener;
-            self.active_ssid = Some(cfg.ssid.clone());
-
-            // Give Windows a brief moment to bring up the virtual adapter, then configure its IP.
-            std::thread::sleep(std::time::Duration::from_millis(600));
-
-            let iface = cfg
-                .preferred_adapter
-                .clone()
-                .or_else(find_wifi_direct_interface_name)
-                .unwrap_or_else(|| "Local Area Connection* 1".to_string());
-
-            if let Err(e) = configure_ap_interface(&iface, cfg.gateway_ip, cfg.subnet_mask) {
-                warn!(
-                    "SoftAP started, but static IP configuration on '{}' returned: {}",
-                    iface, e
-                );
+            // Try Primary: Windows NetworkOperatorTetheringManager (guaranteed visible SSID beacon).
+            match self.start_via_tethering_manager(cfg) {
+                Ok(info) => return Ok(info),
+                Err(e) => {
+                    warn!(
+                        "NetworkOperatorTetheringManager unavailable ({}), falling back to WiFiDirectAdvertisementPublisher...",
+                        e
+                    );
+                }
             }
 
-            self.interface_name = Some(iface.clone());
-            Ok(iface)
+            // Fallback: Direct Wi-Fi Direct Autonomous Group Owner SoftAP
+            self.start_via_wifi_direct(cfg)
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -162,9 +130,200 @@ impl SoftApController {
         }
     }
 
+    #[cfg(target_os = "windows")]
+    fn start_via_tethering_manager(&mut self, cfg: &HotspotConfig) -> Result<StartedApInfo> {
+        // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
+        let _ = std::process::Command::new("sc")
+            .args(["start", "icssvc"])
+            .output();
+
+        let profile = NetworkInformation::GetInternetConnectionProfile()
+            .context("No active Windows internet connection profile found")?;
+
+        let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
+            .context("Failed to create NetworkOperatorTetheringManager")?;
+
+        // Configure custom SSID & WPA2 Passphrase
+        let ap_cfg = manager
+            .GetCurrentAccessPointConfiguration()
+            .context("Failed to read current AP configuration")?;
+        ap_cfg
+            .SetSsid(&HSTRING::from(&cfg.ssid))
+            .context("Failed to set AP SSID")?;
+        ap_cfg
+            .SetPassphrase(&HSTRING::from(&cfg.passphrase))
+            .context("Failed to set AP Passphrase")?;
+        manager
+            .ConfigureAccessPointAsync(&ap_cfg)
+            .context("ConfigureAccessPointAsync failed")?
+            .get()
+            .context("Applying SSID/Passphrase failed")?;
+
+        // Start broadcasting the real Wi-Fi SoftAP radio beacon
+        info!(
+            "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
+            cfg.ssid
+        );
+        let result = manager
+            .StartTetheringAsync()
+            .context("StartTetheringAsync call failed")?
+            .get()
+            .context("StartTetheringAsync wait failed")?;
+
+        let status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+        if status != TetheringOperationStatus::Success {
+            return Err(anyhow!(
+                "Windows Mobile Hotspot radio failed to start (status: {:?}). Try running the Self-Healer.",
+                status
+            ));
+        }
+
+        // Wait briefly for the virtual AP interface to come up
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let iface = find_wifi_direct_interface_name()
+            .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+
+        // Enable IPv4 forwarding on the virtual AP interface so Wintun can route traffic
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "set",
+                "interface",
+                &iface,
+                "forwarding=enabled",
+            ])
+            .output();
+
+        self.tethering_manager = Some(manager);
+        self.interface_name = Some(iface.clone());
+        self.active_ssid = Some(cfg.ssid.clone());
+
+        info!(
+            "SoftAP broadcasting '{}' via NetworkOperatorTetheringManager on '{}'",
+            cfg.ssid, iface
+        );
+
+        Ok(StartedApInfo {
+            interface_name: iface,
+            gateway_ip: Ipv4Addr::new(192, 168, 137, 1),
+            managed_by_tethering: true,
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_via_wifi_direct(&mut self, cfg: &HotspotConfig) -> Result<StartedApInfo> {
+        info!(
+            "Starting WinRT WiFiDirectAdvertisementPublisher for SSID '{}'",
+            cfg.ssid
+        );
+
+        let publisher = WiFiDirectAdvertisementPublisher::new()
+            .context("Failed to create WiFiDirectAdvertisementPublisher")?;
+
+        let advertisement = publisher
+            .Advertisement()
+            .context("Failed to get WiFiDirectAdvertisement")?;
+
+        advertisement
+            .SetIsAutonomousGroupOwnerEnabled(true)
+            .context("Failed to enable Autonomous Group Owner (SoftAP mode)")?;
+
+        advertisement
+            .SetListenStateDiscoverability(
+                WiFiDirectAdvertisementListenStateDiscoverability::Normal,
+            )
+            .context("Failed to set ListenStateDiscoverability")?;
+
+        let legacy = advertisement
+            .LegacySettings()
+            .context("Failed to access WiFiDirectLegacySettings")?;
+
+        legacy
+            .SetIsEnabled(true)
+            .context("Failed to enable Legacy SoftAP settings")?;
+        legacy
+            .SetSsid(&HSTRING::from(&cfg.ssid))
+            .context("Failed to set SoftAP SSID")?;
+
+        let cred =
+            PasswordCredential::new().context("Failed to create PasswordCredential")?;
+        cred.SetPassword(&HSTRING::from(&cfg.passphrase))
+            .context("Failed to set passphrase on PasswordCredential")?;
+        legacy
+            .SetPassphrase(&cred)
+            .context("Failed to apply passphrase to LegacySettings")?;
+
+        // Attach a ConnectionListener with a real handler so Windows keeps the Legacy SoftAP beacon alive.
+        let listener = WiFiDirectConnectionListener::new().ok();
+        if let Some(ref l) = listener {
+            let handler = TypedEventHandler::<
+                WiFiDirectConnectionListener,
+                WiFiDirectConnectionRequestedEventArgs,
+            >::new(|_sender, _args| Ok(()));
+            let _ = l.ConnectionRequested(&handler);
+        }
+
+        publisher
+            .Start()
+            .context("Failed to start Wi-Fi Direct SoftAP publisher")?;
+
+        // Wait up to 3 seconds for the publisher to reach Started (never silently ignore Aborted!)
+        let mut started = false;
+        for _ in 0..30 {
+            if let Ok(st) = publisher.Status() {
+                if st == WiFiDirectAdvertisementPublisherStatus::Started {
+                    started = true;
+                    break;
+                }
+                if st == WiFiDirectAdvertisementPublisherStatus::Aborted {
+                    return Err(anyhow!(
+                        "Wi-Fi Direct SoftAP was aborted by the Wi-Fi driver. Make sure Wi-Fi is turned ON and not in Airplane Mode."
+                    ));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if !started {
+            return Err(anyhow!(
+                "Timed out waiting for Wi-Fi Direct SoftAP to start broadcasting."
+            ));
+        }
+
+        self.publisher = Some(publisher);
+        self._listener = listener;
+        self.active_ssid = Some(cfg.ssid.clone());
+
+        std::thread::sleep(std::time::Duration::from_millis(600));
+
+        // ONLY configure static IP on the Microsoft Wi-Fi Direct Virtual Adapter — never overwrite the main Wi-Fi adapter!
+        let iface = find_wifi_direct_interface_name()
+            .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+
+        if let Err(e) = configure_ap_interface(&iface, cfg.gateway_ip, cfg.subnet_mask) {
+            warn!(
+                "SoftAP started, but static IP configuration on '{}' returned: {}",
+                iface, e
+            );
+        }
+
+        self.interface_name = Some(iface.clone());
+        Ok(StartedApInfo {
+            interface_name: iface,
+            gateway_ip: cfg.gateway_ip,
+            managed_by_tethering: false,
+        })
+    }
+
     pub fn stop(&mut self) {
         #[cfg(target_os = "windows")]
         {
+            if let Some(mgr) = self.tethering_manager.take() {
+                if let Ok(op) = mgr.StopTetheringAsync() {
+                    let _ = op.get();
+                }
+                info!("Stopped Windows NetworkOperatorTetheringManager SoftAP");
+            }
             if let Some(publisher) = self.publisher.take() {
                 if let Err(e) = publisher.Stop() {
                     warn!("Error stopping WiFiDirectAdvertisementPublisher: {}", e);

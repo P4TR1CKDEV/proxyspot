@@ -1,8 +1,11 @@
+pub mod autostart;
 pub mod config;
 pub mod device;
 pub mod ipc;
 pub mod sysproxy;
+pub mod updater;
 
+pub use autostart::{is_autostart_enabled, set_autostart};
 pub use config::{AppConfig, HotspotConfig, ProxyProfile, ProxyProtocol, RoutingConfig};
 pub use device::{DeviceInfo, RoutingPolicy};
 pub use ipc::{
@@ -10,3 +13,4 @@ pub use ipc::{
     ServiceStatusSnapshot, IPC_PIPE_NAME,
 };
 pub use sysproxy::{detect_windows_system_proxy, parse_proxy_spec};
+pub use updater::{check_for_update, download_and_apply_update, UpdateInfo};

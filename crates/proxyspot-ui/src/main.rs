@@ -5,37 +5,68 @@ mod qr;
 mod tray;
 
 use backend::BackendClient;
-use eframe::egui;
+use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
 use proxyspot_core::{
-    AppConfig, DaemonCommand, DaemonResponse, DeviceInfo, DiagnosticsReport, HotspotState,
-    ProxyProfile, ProxyProtocol, RoutingPolicy, ServiceStatusSnapshot,
+    check_for_update, download_and_apply_update, is_autostart_enabled, set_autostart, AppConfig,
+    DaemonCommand, DaemonResponse, DeviceInfo, DiagnosticsReport, HotspotState, ProxyProfile,
+    ProxyProtocol, RoutingPolicy, ServiceStatusSnapshot, UpdateInfo,
 };
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use tray::{AppTray, TrayAction};
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// Design palette (Deep Obsidian + Emerald)
+const BG_CANVAS: Color32 = Color32::from_rgb(11, 17, 32);
+const BG_SIDEBAR: Color32 = Color32::from_rgb(15, 23, 42);
+const BG_CARD: Color32 = Color32::from_rgb(20, 30, 51);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 52, 79);
+const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+const ACCENT_EMERALD_BRIGHT: Color32 = Color32::from_rgb(52, 211, 153);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
+const ACCENT_ROSE: Color32 = Color32::from_rgb(239, 68, 68);
+const ACCENT_SKY: Color32 = Color32::from_rgb(56, 189, 248);
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
-    Hotspot,
+enum NavPage {
+    Dashboard,
     Proxy,
     Devices,
-    Diagnostics,
+    Settings,
+}
+
+enum UpdateMsg {
+    Checked(Result<UpdateInfo, String>),
+    Applied(Result<(), String>),
 }
 
 struct ProxySpotApp {
     backend: BackendClient,
     tray: Option<AppTray>,
-    tab: ActiveTab,
+    page: NavPage,
     status: ServiceStatusSnapshot,
     draft_config: AppConfig,
     diagnostics: Option<DiagnosticsReport>,
     heal_log: Vec<String>,
-    banner_msg: Option<(String, bool)>,
+    toast: Option<(String, bool, Instant)>,
     show_password: bool,
+    autostart_enabled: bool,
     last_poll: Instant,
+    start_minimized: bool,
+    applied_minimized: bool,
 
-    // QR texture cache
+    // QR cache
     qr_payload_cached: String,
     qr_texture: Option<egui::TextureHandle>,
+
+    // Updater state
+    update_info: Option<UpdateInfo>,
+    update_status: String,
+    update_busy: bool,
+    update_rx: mpsc::Receiver<UpdateMsg>,
+    update_tx: mpsc::Sender<UpdateMsg>,
 
     // New proxy profile form
     new_name: String,
@@ -47,7 +78,9 @@ struct ProxySpotApp {
 }
 
 impl ProxySpotApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
+        apply_modern_theme(&cc.egui_ctx);
+
         let mut backend = BackendClient::new();
         let status = match backend.send(DaemonCommand::GetStatus) {
             DaemonResponse::Status(s) => s,
@@ -70,26 +103,75 @@ impl ProxySpotApp {
             _ => None,
         };
 
-        Self {
+        let (update_tx, update_rx) = mpsc::channel();
+        let mut app = Self {
             backend,
             tray: AppTray::try_new(),
-            tab: ActiveTab::Hotspot,
+            page: NavPage::Dashboard,
             status,
             draft_config,
             diagnostics,
             heal_log: Vec::new(),
-            banner_msg: None,
+            toast: None,
             show_password: false,
+            autostart_enabled: is_autostart_enabled(),
             last_poll: Instant::now(),
+            start_minimized,
+            applied_minimized: false,
             qr_payload_cached: String::new(),
             qr_texture: None,
+            update_info: None,
+            update_status: format!("Current version: v{}", APP_VERSION),
+            update_busy: false,
+            update_rx,
+            update_tx,
             new_name: String::new(),
             new_protocol: ProxyProtocol::Socks5,
             new_host: "127.0.0.1".into(),
             new_port: "10808".into(),
             new_user: String::new(),
             new_pass: String::new(),
+        };
+
+        // Trigger silent background update check on startup
+        app.trigger_update_check();
+
+        // Optional auto-start hotspot on launch
+        if app.draft_config.auto_start_hotspot {
+            app.toggle_hotspot();
         }
+
+        app
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>, is_err: bool) {
+        self.toast = Some((msg.into(), is_err, Instant::now()));
+    }
+
+    fn trigger_update_check(&mut self) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = "Checking GitHub Releases...".into();
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let res = check_for_update(APP_VERSION).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateMsg::Checked(res));
+        });
+    }
+
+    fn trigger_update_install(&mut self, url: String) {
+        if self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = "Downloading update & preparing restart...".into();
+        let tx = self.update_tx.clone();
+        std::thread::spawn(move || {
+            let res = download_and_apply_update(&url).map_err(|e| e.to_string());
+            let _ = tx.send(UpdateMsg::Applied(res));
+        });
     }
 
     fn refresh_status(&mut self) {
@@ -99,18 +181,18 @@ impl ProxySpotApp {
         self.last_poll = Instant::now();
     }
 
-    fn save_config(&mut self) {
+    fn save_config(&mut self, silent: bool) {
         match self
             .backend
             .send(DaemonCommand::UpdateConfig(self.draft_config.clone()))
         {
             DaemonResponse::Status(s) => {
                 self.status = s;
-                self.banner_msg = Some(("Configuration saved.".into(), false));
+                if !silent {
+                    self.show_toast("Settings saved.", false);
+                }
             }
-            DaemonResponse::Error(e) => {
-                self.banner_msg = Some((e, true));
-            }
+            DaemonResponse::Error(e) => self.show_toast(e, true),
             _ => {}
         }
     }
@@ -123,20 +205,44 @@ impl ProxySpotApp {
         if is_on {
             if let DaemonResponse::Status(s) = self.backend.send(DaemonCommand::StopHotspot) {
                 self.status = s;
-                self.banner_msg = Some(("Hotspot stopped.".into(), false));
+                self.show_toast("Hotspot stopped.", false);
             }
         } else {
-            self.save_config();
+            self.save_config(true);
             match self.backend.send(DaemonCommand::StartHotspot) {
                 DaemonResponse::Status(s) => {
                     self.status = s;
-                    self.banner_msg = Some(("Hotspot started!".into(), false));
+                    self.show_toast(
+                        format!(
+                            "Broadcasting '{}' — scan the QR code on your phone!",
+                            self.draft_config.hotspot.ssid
+                        ),
+                        false,
+                    );
                 }
-                DaemonResponse::Error(e) => {
-                    self.banner_msg = Some((e, true));
-                }
+                DaemonResponse::Error(e) => self.show_toast(e, true),
                 _ => {}
             }
+        }
+    }
+
+    fn detect_system_proxy(&mut self) {
+        match self.backend.send(DaemonCommand::DetectSystemProxy) {
+            DaemonResponse::DetectedProxy(Some(prof)) => {
+                let id = prof.id.clone();
+                self.draft_config.profiles.retain(|p| p.id != id);
+                self.draft_config.profiles.insert(0, prof.clone());
+                self.draft_config.active_profile_id = Some(id);
+                self.save_config(true);
+                self.show_toast(format!("Hooked Windows system proxy: {}", prof.addr()), false);
+            }
+            DaemonResponse::DetectedProxy(None) => {
+                self.show_toast(
+                    "No active Windows system proxy found. Enable your proxy app or select a profile below.",
+                    true,
+                );
+            }
+            _ => {}
         }
     }
 
@@ -152,6 +258,39 @@ impl ProxySpotApp {
     }
 }
 
+fn apply_modern_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = BG_CANVAS;
+    visuals.window_fill = BG_CARD;
+    visuals.extreme_bg_color = Color32::from_rgb(15, 23, 42);
+    visuals.faint_bg_color = Color32::from_rgb(24, 36, 61);
+    visuals.widgets.noninteractive.bg_fill = BG_CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 41, 59);
+    visuals.widgets.inactive.rounding = Rounding::same(7.0);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(43, 58, 82);
+    visuals.widgets.hovered.rounding = Rounding::same(7.0);
+    visuals.widgets.active.bg_fill = ACCENT_EMERALD;
+    visuals.widgets.active.rounding = Rounding::same(7.0);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(16, 185, 129, 45);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_EMERALD_BRIGHT);
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(10.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 7.0);
+    ctx.set_style(style);
+}
+
+fn card_frame() -> egui::Frame {
+    egui::Frame::none()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .rounding(Rounding::same(10.0))
+        .inner_margin(Margin::same(16.0))
+}
+
 impl eframe::App for ProxySpotApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.backend.is_using_daemon() {
@@ -160,6 +299,37 @@ impl eframe::App for ProxySpotApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.start_minimized && !self.applied_minimized {
+            self.applied_minimized = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Poll async updater messages
+        while let Ok(msg) = self.update_rx.try_recv() {
+            self.update_busy = false;
+            match msg {
+                UpdateMsg::Checked(Ok(info)) => {
+                    if info.update_available {
+                        self.update_status = format!("New version v{} available!", info.latest_version);
+                    } else {
+                        self.update_status = format!("You're up to date (v{}).", APP_VERSION);
+                    }
+                    self.update_info = Some(info);
+                }
+                UpdateMsg::Checked(Err(e)) => {
+                    self.update_status = format!("Update check failed: {}", e);
+                }
+                UpdateMsg::Applied(Ok(())) => {
+                    self.show_toast("Update downloaded! Restarting ProxySpot...", false);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateMsg::Applied(Err(e)) => {
+                    self.update_status = format!("Update install failed: {}", e);
+                    self.show_toast(format!("Update failed: {}", e), true);
+                }
+            }
+        }
+
         // Poll tray menu events
         if let Some(ref tray) = self.tray {
             if let Some(action) = tray.poll_action() {
@@ -169,552 +339,796 @@ impl eframe::App for ProxySpotApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     TrayAction::ToggleHotspot => self.toggle_hotspot(),
-                    TrayAction::Quit => {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
+                    TrayAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 }
             }
         }
 
-        // Refresh live status every 1s
+        // Auto-expire toast after 6s
+        if let Some((_, _, when)) = self.toast {
+            if when.elapsed() > Duration::from_secs(6) {
+                self.toast = None;
+            }
+        }
+
         if self.last_poll.elapsed() >= Duration::from_secs(1) {
             self.refresh_status();
         }
-        ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_millis(400));
 
-        // Top Header Bar
-        egui::TopBottomPanel::top("header").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.heading(
-                    egui::RichText::new("ProxySpot")
+        // Left Sidebar Navigation
+        egui::SidePanel::left("sidebar")
+            .resizable(false)
+            .exact_width(205.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_SIDEBAR)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .inner_margin(Margin::same(14.0)),
+            )
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("ProxySpot")
+                        .size(22.0)
                         .strong()
-                        .color(egui::Color32::from_rgb(52, 211, 153)),
+                        .color(ACCENT_EMERALD_BRIGHT),
                 );
                 ui.label(
-                    egui::RichText::new("Zero-Config Transparent Proxy Hotspot")
-                        .weak()
-                        .small(),
+                    RichText::new("Transparent Proxy Hotspot")
+                        .size(11.0)
+                        .color(TEXT_MUTED),
                 );
+                ui.add_space(16.0);
+
+                let nav_items = [
+                    (NavPage::Dashboard, "Dashboard"),
+                    (NavPage::Proxy, "Proxy & Routing"),
+                    (
+                        NavPage::Devices,
+                        if self.status.devices.is_empty() {
+                            "Devices"
+                        } else {
+                            "Devices (Active)"
+                        },
+                    ),
+                    (NavPage::Settings, "Settings & Updates"),
+                ];
+
+                for (page, label) in nav_items {
+                    let selected = self.page == page;
+                    let fill = if selected {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 36)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let text_color = if selected {
+                        ACCENT_EMERALD_BRIGHT
+                    } else {
+                        Color32::from_rgb(203, 213, 225)
+                    };
+                    let btn = egui::Button::new(RichText::new(label).size(14.0).color(text_color))
+                        .fill(fill)
+                        .stroke(if selected {
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 90))
+                        } else {
+                            Stroke::NONE
+                        })
+                        .min_size(Vec2::new(175.0, 36.0));
+                    if ui.add(btn).clicked() {
+                        self.page = page;
+                    }
+                    ui.add_space(2.0);
+                }
+
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
+                    ui.label(
+                        RichText::new(format!("v{}  •  Standalone", APP_VERSION))
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    let (dot, text) = if self.status.proxy_reachable {
+                        (ACCENT_EMERALD_BRIGHT, "Upstream Proxy Online")
+                    } else {
+                        (ACCENT_AMBER, "Proxy Idle / Checking")
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(dot));
+                        ui.label(RichText::new(text).size(11.5).color(TEXT_MUTED));
+                    });
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!(
+                            "↓ {}   ↑ {}",
+                            format_bytes(self.status.total_rx_bytes),
+                            format_bytes(self.status.total_tx_bytes)
+                        ))
+                        .size(11.5)
+                        .color(Color32::from_rgb(203, 213, 225)),
+                    );
+                });
+            });
+
+        // Main Central Panel
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(BG_CANVAS).inner_margin(Margin::same(20.0)))
+            .show(ctx, |ui| {
+                // Update available banner
+                if let Some(info) = self.update_info.clone() {
+                    if info.update_available {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 28))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_SKY))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Update available: v{} (you have v{})",
+                                            info.latest_version, info.current_version
+                                        ))
+                                        .strong()
+                                        .color(ACCENT_SKY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if let Some(url) = info.download_url {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.update_busy,
+                                                        egui::Button::new(
+                                                            RichText::new("Install Update Now")
+                                                                .color(Color32::WHITE),
+                                                        )
+                                                        .fill(ACCENT_SKY),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.trigger_update_install(url);
+                                                }
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(10.0);
+                    }
+                }
+
+                // Toast / Error banner
+                if let Some((ref msg, is_err, _)) = self.toast.clone() {
+                    let accent = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD_BRIGHT };
+                    egui::Frame::none()
+                        .fill(if is_err {
+                            Color32::from_rgba_unmultiplied(239, 68, 68, 26)
+                        } else {
+                            Color32::from_rgba_unmultiplied(16, 185, 129, 26)
+                        })
+                        .stroke(Stroke::new(1.0_f32, accent))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(msg).color(accent));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("✕").clicked() {
+                                            self.toast = None;
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+
+                if let Some(ref err) = self.status.last_error {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
+                        .stroke(Stroke::new(1.0_f32, ACCENT_ROSE))
+                        .rounding(Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Engine notice: {}", err)).color(ACCENT_ROSE),
+                            );
+                        });
+                    ui.add_space(10.0);
+                }
+
+                egui::ScrollArea::vertical().show(ui, |ui| match self.page {
+                    NavPage::Dashboard => self.ui_dashboard(ctx, ui),
+                    NavPage::Proxy => self.ui_proxy(ui),
+                    NavPage::Devices => self.ui_devices(ui),
+                    NavPage::Settings => self.ui_settings(ui),
+                });
+            });
+    }
+}
+
+impl ProxySpotApp {
+    fn ui_dashboard(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        self.ensure_qr_texture(ctx);
+
+        let is_active = matches!(
+            self.status.state,
+            HotspotState::Running | HotspotState::Starting | HotspotState::KillSwitchTripped
+        );
+
+        // Hero Power Card
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    let (badge_text, badge_color) = match self.status.state {
+                        HotspotState::Stopped => ("OFFLINE", TEXT_MUTED),
+                        HotspotState::Starting => ("STARTING...", ACCENT_AMBER),
+                        HotspotState::Running => ("BROADCASTING WI-FI", ACCENT_EMERALD_BRIGHT),
+                        HotspotState::KillSwitchTripped => ("KILL SWITCH HOLDING", ACCENT_AMBER),
+                        HotspotState::Error => ("ERROR", ACCENT_ROSE),
+                    };
+                    ui.label(RichText::new(badge_text).size(12.0).strong().color(badge_color));
+                    ui.label(
+                        RichText::new(if is_active {
+                            format!("Hotspot '{}' is Live", self.draft_config.hotspot.ssid)
+                        } else {
+                            "Ready to Share Your Proxy Over Wi-Fi".into()
+                        })
+                        .size(20.0)
+                        .strong(),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Join from any phone or laptop — no proxy IP, port, or client app required.",
+                        )
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let is_active = matches!(
-                        self.status.state,
-                        HotspotState::Running
-                            | HotspotState::Starting
-                            | HotspotState::KillSwitchTripped
-                    );
-                    let btn_text = if is_active {
+                    let btn_label = if is_active {
                         "Stop Hotspot"
                     } else {
                         "Start Hotspot"
                     };
-                    let btn_color = if is_active {
-                        egui::Color32::from_rgb(220, 38, 38)
+                    let btn_fill = if is_active {
+                        ACCENT_ROSE
                     } else {
-                        egui::Color32::from_rgb(16, 185, 129)
+                        ACCENT_EMERALD
                     };
                     if ui
                         .add(
                             egui::Button::new(
-                                egui::RichText::new(btn_text)
+                                RichText::new(btn_label)
+                                    .size(15.0)
                                     .strong()
-                                    .color(egui::Color32::WHITE),
+                                    .color(Color32::WHITE),
                             )
-                            .fill(btn_color)
-                            .min_size(egui::vec2(120.0, 30.0)),
+                            .fill(btn_fill)
+                            .rounding(Rounding::same(8.0))
+                            .min_size(Vec2::new(150.0, 42.0)),
                         )
                         .clicked()
                     {
                         self.toggle_hotspot();
                     }
-
-                    let (state_label, state_color) = match self.status.state {
-                        HotspotState::Stopped => ("STOPPED", egui::Color32::GRAY),
-                        HotspotState::Starting => ("STARTING...", egui::Color32::YELLOW),
-                        HotspotState::Running => ("RUNNING", egui::Color32::from_rgb(52, 211, 153)),
-                        HotspotState::KillSwitchTripped => (
-                            "KILL SWITCH TRIPPED",
-                            egui::Color32::from_rgb(245, 158, 11),
-                        ),
-                        HotspotState::Error => ("ERROR", egui::Color32::from_rgb(239, 68, 68)),
-                    };
-                    ui.label(egui::RichText::new(state_label).strong().color(state_color));
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, ActiveTab::Hotspot, "Hotspot & QR");
-                ui.selectable_value(&mut self.tab, ActiveTab::Proxy, "Proxy & Routing");
-                ui.selectable_value(
-                    &mut self.tab,
-                    ActiveTab::Devices,
-                    format!("Devices ({})", self.status.devices.len()),
-                );
-                ui.selectable_value(&mut self.tab, ActiveTab::Diagnostics, "Diagnostics & Healer");
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mode = if self.backend.is_using_daemon() {
-                        "Daemon Service"
-                    } else {
-                        "Standalone Mode"
-                    };
-                    ui.label(egui::RichText::new(mode).small().weak());
-                });
-            });
-            ui.add_space(4.0);
-        });
-
-        // Bottom Status Strip
-        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let proxy_str = self
-                    .status
-                    .active_proxy_label
-                    .as_deref()
-                    .unwrap_or("No upstream proxy selected");
-                let dot_color = if self.status.proxy_reachable {
-                    egui::Color32::from_rgb(52, 211, 153)
-                } else {
-                    egui::Color32::from_rgb(245, 158, 11)
-                };
-                ui.label(egui::RichText::new("●").color(dot_color));
-                ui.label(egui::RichText::new(proxy_str).small());
-
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(format!(
-                        "FakeIP DNS Entries: {}",
-                        self.status.fake_ip_entries
-                    ))
-                    .small()
-                    .weak(),
-                );
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "↓ {}  ↑ {}",
-                            format_bytes(self.status.total_rx_bytes),
-                            format_bytes(self.status.total_tx_bytes)
-                        ))
-                        .small(),
-                    );
                 });
             });
         });
 
-        // Main Content
-        egui::CentralPanel::default().show(ctx, |ui| {
-            if let Some((ref msg, is_err)) = self.banner_msg.clone() {
-                let color = if is_err {
-                    egui::Color32::from_rgb(239, 68, 68)
-                } else {
-                    egui::Color32::from_rgb(52, 211, 153)
-                };
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(msg).color(color));
-                    if ui.small_button("Dismiss").clicked() {
-                        self.banner_msg = None;
-                    }
-                });
-                ui.separator();
-            }
+        ui.add_space(14.0);
 
-            if let Some(ref err) = self.status.last_error {
-                ui.label(
-                    egui::RichText::new(format!("Last daemon error: {}", err))
-                        .color(egui::Color32::from_rgb(239, 68, 68)),
-                );
-                ui.separator();
-            }
-
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                ActiveTab::Hotspot => self.ui_hotspot_tab(ctx, ui),
-                ActiveTab::Proxy => self.ui_proxy_tab(ui),
-                ActiveTab::Devices => self.ui_devices_tab(ui),
-                ActiveTab::Diagnostics => self.ui_diagnostics_tab(ui),
-            });
-        });
-    }
-}
-
-impl ProxySpotApp {
-    fn ui_hotspot_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        self.ensure_qr_texture(ctx);
-
+        // Two-column layout: Wi-Fi Credentials + Instant QR
         ui.columns(2, |cols| {
-            // Left: AP Settings
-            cols[0].heading("Access Point Settings");
-            cols[0].add_space(6.0);
-
-            egui::Grid::new("ap_grid")
-                .num_columns(2)
-                .spacing([12.0, 8.0])
-                .show(&mut cols[0], |ui| {
-                    ui.label("Network SSID:");
-                    ui.text_edit_singleline(&mut self.draft_config.hotspot.ssid);
-                    ui.end_row();
-
-                    ui.label("WPA2 Password:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.draft_config.hotspot.passphrase)
-                                .password(!self.show_password),
-                        );
-                        if ui
-                            .small_button(if self.show_password { "Hide" } else { "Show" })
-                            .clicked()
-                        {
-                            self.show_password = !self.show_password;
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label("Gateway / DNS IP:");
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} (Embedded DHCP + FakeIP)",
-                            self.draft_config.hotspot.gateway_ip
-                        ))
-                        .monospace(),
-                    );
-                    ui.end_row();
-
-                    ui.label("DHCP Lease Pool:");
-                    let gw = self.draft_config.hotspot.gateway_ip.octets();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}.{}.{}.{} – {}",
-                            gw[0],
-                            gw[1],
-                            gw[2],
-                            self.draft_config.hotspot.dhcp_pool_start,
-                            self.draft_config.hotspot.dhcp_pool_end
-                        ))
-                        .monospace(),
-                    );
-                    ui.end_row();
-
-                    ui.label("Preferred Adapter:");
-                    let current = self
-                        .draft_config
-                        .hotspot
-                        .preferred_adapter
-                        .clone()
-                        .unwrap_or_else(|| "Auto (Wi-Fi Direct Virtual Adapter)".into());
-                    egui::ComboBox::from_id_salt("adapter_combo")
-                        .selected_text(current)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.draft_config.hotspot.preferred_adapter,
-                                None,
-                                "Auto (Wi-Fi Direct Virtual Adapter)",
-                            );
-                            if let Some(ref diag) = self.diagnostics {
-                                for a in &diag.adapters {
-                                    ui.selectable_value(
-                                        &mut self.draft_config.hotspot.preferred_adapter,
-                                        Some(a.name.clone()),
-                                        &a.name,
-                                    );
-                                }
-                            }
-                        });
-                    ui.end_row();
-                });
-
-            cols[0].add_space(12.0);
-            if cols[0].button("Save Hotspot Settings").clicked() {
-                self.save_config();
-            }
-
-            // Right: Instant Join QR Code
-            cols[1].vertical_centered(|ui| {
-                ui.heading("Instant Join QR Code");
-                ui.label(
-                    egui::RichText::new("Scan with phone camera — zero proxy config needed")
-                        .small()
-                        .weak(),
-                );
+            card_frame().show(&mut cols[0], |ui| {
+                ui.label(RichText::new("Wi-Fi Credentials").size(15.0).strong());
                 ui.add_space(8.0);
-                if let Some(ref tex) = self.qr_texture {
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(190.0, 190.0)));
-                }
+
+                ui.label(RichText::new("Network Name (SSID)").size(12.0).color(TEXT_MUTED));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.draft_config.hotspot.ssid)
+                        .desired_width(f32::INFINITY),
+                );
                 ui.add_space(6.0);
+
                 ui.label(
-                    egui::RichText::new(format!("SSID: {}", self.draft_config.hotspot.ssid))
-                        .monospace()
-                        .strong(),
+                    RichText::new("WPA2 Password (min 8 chars)")
+                        .size(12.0)
+                        .color(TEXT_MUTED),
                 );
-            });
-        });
-    }
-
-    fn ui_proxy_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Upstream Proxy & Routing Engine");
-        ui.add_space(6.0);
-
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.draft_config.routing.auto_hook_system_proxy,
-                "Auto-Hook Windows System Proxy",
-            );
-            if ui.button("Detect System Proxy Now").clicked() {
-                match self.backend.send(DaemonCommand::DetectSystemProxy) {
-                    DaemonResponse::DetectedProxy(Some(prof)) => {
-                        let id = prof.id.clone();
-                        self.draft_config.profiles.retain(|p| p.id != id);
-                        self.draft_config.profiles.insert(0, prof.clone());
-                        self.draft_config.active_profile_id = Some(id);
-                        self.save_config();
-                        self.banner_msg =
-                            Some((format!("Hooked system proxy: {}", prof.addr()), false));
-                    }
-                    DaemonResponse::DetectedProxy(None) => {
-                        self.banner_msg = Some((
-                            "No active Windows system proxy found in Internet Settings.".into(),
-                            true,
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        });
-
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.checkbox(
-                &mut self.draft_config.routing.kill_switch,
-                "Proxy Kill Switch (freeze forwarding if proxy drops)",
-            );
-            ui.checkbox(
-                &mut self.draft_config.routing.block_quic_udp_443,
-                "Block QUIC (UDP 443 -> force TCP fallback)",
-            );
-            ui.checkbox(
-                &mut self.draft_config.routing.enable_fake_ip_dns,
-                "FakeIP DNS (zero DNS leaks)",
-            );
-        });
-
-        ui.add_space(8.0);
-        if ui.button("Apply Routing Settings").clicked() {
-            self.save_config();
-        }
-
-        ui.separator();
-        ui.heading("Saved Proxy Profiles");
-        ui.add_space(4.0);
-
-        let mut remove_id: Option<String> = None;
-        for prof in &self.draft_config.profiles {
-            let selected = self.draft_config.active_profile_id.as_deref() == Some(&prof.id);
-            ui.horizontal(|ui| {
-                if ui.radio(selected, "").clicked() {
-                    self.draft_config.active_profile_id = Some(prof.id.clone());
-                }
-                ui.label(egui::RichText::new(&prof.name).strong());
-                ui.label(
-                    egui::RichText::new(format!("[{}] {}", prof.protocol.as_str(), prof.addr()))
-                        .monospace()
-                        .weak(),
-                );
-                if ui.small_button("Remove").clicked() {
-                    remove_id = Some(prof.id.clone());
-                }
-            });
-        }
-        if let Some(id) = remove_id {
-            self.draft_config.profiles.retain(|p| p.id != id);
-            if self.draft_config.active_profile_id.as_deref() == Some(&id) {
-                self.draft_config.active_profile_id =
-                    self.draft_config.profiles.first().map(|p| p.id.clone());
-            }
-            self.save_config();
-        }
-
-        ui.separator();
-        ui.heading("Add Proxy Profile");
-        egui::Grid::new("add_proxy_grid")
-            .num_columns(4)
-            .spacing([8.0, 6.0])
-            .show(ui, |ui| {
-                ui.label("Name:");
-                ui.text_edit_singleline(&mut self.new_name);
-                ui.label("Protocol:");
-                egui::ComboBox::from_id_salt("new_proto")
-                    .selected_text(self.new_protocol.as_str())
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.new_protocol, ProxyProtocol::Socks5, "SOCKS5");
-                        ui.selectable_value(
-                            &mut self.new_protocol,
-                            ProxyProtocol::Http,
-                            "HTTP CONNECT",
-                        );
-                    });
-                ui.end_row();
-
-                ui.label("Host:");
-                ui.text_edit_singleline(&mut self.new_host);
-                ui.label("Port:");
-                ui.text_edit_singleline(&mut self.new_port);
-                ui.end_row();
-
-                ui.label("Username (opt):");
-                ui.text_edit_singleline(&mut self.new_user);
-                ui.label("Password (opt):");
-                ui.add(egui::TextEdit::singleline(&mut self.new_pass).password(true));
-                ui.end_row();
-            });
-
-        if ui.button("Add Profile").clicked() {
-            if let Ok(port) = self.new_port.trim().parse::<u16>() {
-                let name = if self.new_name.trim().is_empty() {
-                    format!("{} ({}:{})", self.new_protocol.as_str(), self.new_host.trim(), port)
-                } else {
-                    self.new_name.trim().to_string()
-                };
-                let id = format!(
-                    "prof-{}",
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis())
-                        .unwrap_or(0)
-                );
-                let prof = ProxyProfile {
-                    id: id.clone(),
-                    name,
-                    protocol: self.new_protocol,
-                    host: self.new_host.trim().to_string(),
-                    port,
-                    username: (!self.new_user.trim().is_empty()).then(|| self.new_user.trim().into()),
-                    password: (!self.new_pass.is_empty()).then(|| self.new_pass.clone()),
-                };
-                self.draft_config.profiles.push(prof);
-                self.draft_config.active_profile_id = Some(id);
-                self.new_name.clear();
-                self.save_config();
-            } else {
-                self.banner_msg = Some(("Invalid proxy port number.".into(), true));
-            }
-        }
-    }
-
-    fn ui_devices_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Connected Devices — Per-Device Routing");
-        ui.label(
-            egui::RichText::new(
-                "Switch any connected phone or laptop between Proxy, Direct Bypass, or Block in real time.",
-            )
-            .small()
-            .weak(),
-        );
-        ui.add_space(8.0);
-
-        if self.status.devices.is_empty() {
-            ui.group(|ui| {
-                ui.label("No devices connected yet. Start the hotspot and scan the QR code to join.");
-            });
-            return;
-        }
-
-        let mut policy_change: Option<(std::net::Ipv4Addr, RoutingPolicy)> = None;
-
-        egui::Grid::new("devices_grid")
-            .striped(true)
-            .num_columns(5)
-            .spacing([14.0, 8.0])
-            .show(ui, |ui| {
-                ui.strong("Device");
-                ui.strong("IP Address");
-                ui.strong("MAC");
-                ui.strong("Live Speed");
-                ui.strong("Routing Policy");
-                ui.end_row();
-
-                for dev in &self.status.devices {
-                    ui.label(&dev.hostname);
-                    ui.label(egui::RichText::new(dev.ip.to_string()).monospace());
-                    ui.label(egui::RichText::new(&dev.mac).monospace().small());
-                    ui.label(format!(
-                        "↓ {}  ↑ {}",
-                        DeviceInfo::format_rate(dev.rx_bps),
-                        DeviceInfo::format_rate(dev.tx_bps)
-                    ));
-                    ui.horizontal(|ui| {
-                        for (pol, label) in [
-                            (RoutingPolicy::Proxy, "Proxy"),
-                            (RoutingPolicy::Direct, "Direct"),
-                            (RoutingPolicy::Block, "Block"),
-                        ] {
-                            let selected = dev.policy == pol;
-                            if ui.selectable_label(selected, label).clicked() && !selected {
-                                policy_change = Some((dev.ip, pol));
-                            }
-                        }
-                    });
-                    ui.end_row();
-                }
-            });
-
-        if let Some((ip, policy)) = policy_change {
-            if let DaemonResponse::Status(s) = self
-                .backend
-                .send(DaemonCommand::SetDevicePolicy { ip, policy })
-            {
-                self.status = s;
-            }
-        }
-    }
-
-    fn ui_diagnostics_tab(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Pre-Flight Diagnostics & Hotspot Self-Healer");
-            if ui.button("Refresh Checks").clicked() {
-                if let DaemonResponse::Diagnostics(d) =
-                    self.backend.send(DaemonCommand::RunDiagnostics)
-                {
-                    self.diagnostics = Some(d);
-                }
-            }
-            if ui.button("Run Self-Healer").clicked() {
-                if let DaemonResponse::HealResult { actions, report } =
-                    self.backend.send(DaemonCommand::RunSelfHealer)
-                {
-                    self.heal_log = actions;
-                    self.diagnostics = Some(report);
-                }
-            }
-        });
-        ui.add_space(8.0);
-
-        if !self.heal_log.is_empty() {
-            ui.group(|ui| {
-                ui.strong("Self-Healer Actions:");
-                for line in &self.heal_log {
-                    ui.label(format!("• {}", line));
-                }
-            });
-            ui.add_space(6.0);
-        }
-
-        if let Some(ref diag) = self.diagnostics {
-            for check in &diag.checks {
                 ui.horizontal(|ui| {
-                    let (icon, color) = if check.passed {
-                        ("PASS", egui::Color32::from_rgb(52, 211, 153))
-                    } else {
-                        ("WARN", egui::Color32::from_rgb(245, 158, 11))
-                    };
-                    ui.label(egui::RichText::new(icon).strong().color(color));
-                    ui.label(egui::RichText::new(&check.name).strong());
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.draft_config.hotspot.passphrase)
+                            .password(!self.show_password)
+                            .desired_width(ui.available_width() - 105.0),
+                    );
+                    if ui
+                        .button(if self.show_password { "Hide" } else { "Show" })
+                        .clicked()
+                    {
+                        self.show_password = !self.show_password;
+                    }
+                    if ui.button("Copy").clicked() {
+                        ui.ctx()
+                            .copy_text(self.draft_config.hotspot.passphrase.clone());
+                        self.show_toast("Wi-Fi password copied!", false);
+                    }
                 });
-                ui.label(egui::RichText::new(&check.detail).small().weak());
+
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Save Wi-Fi Settings").clicked() {
+                        self.save_config(false);
+                    }
+                    if let Some(ref iface) = self.status.ap_interface_name {
+                        ui.label(RichText::new(format!("Adapter: {}", iface)).size(11.0).color(TEXT_MUTED));
+                    }
+                });
+            });
+
+            card_frame().show(&mut cols[1], |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Scan to Join").size(15.0).strong());
+                    ui.label(
+                        RichText::new("Point your phone camera here to connect instantly")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    if let Some(ref tex) = self.qr_texture {
+                        egui::Frame::none()
+                            .fill(Color32::WHITE)
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(Margin::same(6.0))
+                            .show(ui, |ui| {
+                                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(155.0)));
+                            });
+                    }
+                });
+            });
+        });
+
+        ui.add_space(14.0);
+
+        // Upstream Proxy + Quick Controls Card
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Active Upstream Proxy").size(15.0).strong());
+                    let label = self
+                        .status
+                        .active_proxy_label
+                        .as_deref()
+                        .unwrap_or("No proxy selected — click Auto-Detect or configure one in Proxy & Routing");
+                    ui.label(RichText::new(label).size(12.5).color(ACCENT_EMERALD_BRIGHT));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Auto-Detect System Proxy").clicked() {
+                        self.detect_system_proxy();
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            let mut changed = false;
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .checkbox(&mut self.draft_config.routing.kill_switch, "Proxy Kill Switch")
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(
+                        &mut self.draft_config.routing.block_quic_udp_443,
+                        "Block QUIC (UDP 443)",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.autostart_enabled, "Auto-Launch on Windows Startup")
+                    .changed()
+                {
+                    if let Err(e) = set_autostart(self.autostart_enabled, None) {
+                        self.show_toast(format!("Startup setting failed: {}", e), true);
+                        self.autostart_enabled = is_autostart_enabled();
+                    } else {
+                        self.show_toast(
+                            if self.autostart_enabled {
+                                "ProxySpot will auto-launch silently at Windows login."
+                            } else {
+                                "Auto-launch disabled."
+                            },
+                            false,
+                        );
+                    }
+                }
+            });
+            if changed {
+                self.save_config(true);
+            }
+        });
+    }
+
+    fn ui_proxy(&mut self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Upstream Proxy Profiles").size(16.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Auto-Detect Windows Proxy").clicked() {
+                        self.detect_system_proxy();
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let mut remove_id: Option<String> = None;
+            let mut selection_changed = false;
+            for prof in &self.draft_config.profiles {
+                let selected = self.draft_config.active_profile_id.as_deref() == Some(&prof.id);
+                egui::Frame::none()
+                    .fill(if selected {
+                        Color32::from_rgba_unmultiplied(16, 185, 129, 22)
+                    } else {
+                        Color32::from_rgb(15, 23, 42)
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if selected { ACCENT_EMERALD } else { BORDER_SUBTLE },
+                    ))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.radio(selected, "").clicked() {
+                                self.draft_config.active_profile_id = Some(prof.id.clone());
+                                selection_changed = true;
+                            }
+                            ui.label(RichText::new(&prof.name).strong());
+                            ui.label(
+                                RichText::new(format!(
+                                    "[{}] {}",
+                                    prof.protocol.as_str(),
+                                    prof.addr()
+                                ))
+                                .monospace()
+                                .color(TEXT_MUTED),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Remove").clicked() {
+                                        remove_id = Some(prof.id.clone());
+                                    }
+                                },
+                            );
+                        });
+                    });
                 ui.add_space(4.0);
             }
-        }
+            if selection_changed {
+                self.save_config(false);
+            }
+            if let Some(id) = remove_id {
+                self.draft_config.profiles.retain(|p| p.id != id);
+                if self.draft_config.active_profile_id.as_deref() == Some(&id) {
+                    self.draft_config.active_profile_id =
+                        self.draft_config.profiles.first().map(|p| p.id.clone());
+                }
+                self.save_config(false);
+            }
+        });
+
+        ui.add_space(14.0);
+
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Add Custom Proxy").size(15.0).strong());
+            ui.add_space(8.0);
+            egui::Grid::new("add_proxy_grid")
+                .num_columns(4)
+                .spacing([10.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label("Name:");
+                    ui.text_edit_singleline(&mut self.new_name);
+                    ui.label("Protocol:");
+                    egui::ComboBox::from_id_salt("new_proto")
+                        .selected_text(self.new_protocol.as_str())
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut self.new_protocol, ProxyProtocol::Socks5, "SOCKS5");
+                            ui.selectable_value(
+                                &mut self.new_protocol,
+                                ProxyProtocol::Http,
+                                "HTTP CONNECT",
+                            );
+                        });
+                    ui.end_row();
+
+                    ui.label("Host:");
+                    ui.text_edit_singleline(&mut self.new_host);
+                    ui.label("Port:");
+                    ui.text_edit_singleline(&mut self.new_port);
+                    ui.end_row();
+
+                    ui.label("Username:");
+                    ui.text_edit_singleline(&mut self.new_user);
+                    ui.label("Password:");
+                    ui.add(egui::TextEdit::singleline(&mut self.new_pass).password(true));
+                    ui.end_row();
+                });
+
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Add & Select Profile").color(Color32::WHITE))
+                        .fill(ACCENT_EMERALD),
+                )
+                .clicked()
+            {
+                if let Ok(port) = self.new_port.trim().parse::<u16>() {
+                    let name = if self.new_name.trim().is_empty() {
+                        format!(
+                            "{} ({}:{})",
+                            self.new_protocol.as_str(),
+                            self.new_host.trim(),
+                            port
+                        )
+                    } else {
+                        self.new_name.trim().to_string()
+                    };
+                    let id = format!(
+                        "prof-{}",
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis())
+                            .unwrap_or(0)
+                    );
+                    let prof = ProxyProfile {
+                        id: id.clone(),
+                        name,
+                        protocol: self.new_protocol,
+                        host: self.new_host.trim().to_string(),
+                        port,
+                        username: (!self.new_user.trim().is_empty())
+                            .then(|| self.new_user.trim().into()),
+                        password: (!self.new_pass.is_empty()).then(|| self.new_pass.clone()),
+                    };
+                    self.draft_config.profiles.push(prof);
+                    self.draft_config.active_profile_id = Some(id);
+                    self.new_name.clear();
+                    self.save_config(false);
+                } else {
+                    self.show_toast("Please enter a valid port number.", true);
+                }
+            }
+        });
+    }
+
+    fn ui_devices(&mut self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Connected Devices").size(16.0).strong());
+            ui.label(
+                RichText::new(
+                    "Control each connected device individually: route Through Proxy, Direct Bypass, or Block.",
+                )
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(10.0);
+
+            if self.status.devices.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No devices connected yet. Start the hotspot on the Dashboard and scan the QR code to join.",
+                    )
+                    .color(TEXT_MUTED),
+                );
+                return;
+            }
+
+            let mut policy_change: Option<(std::net::Ipv4Addr, RoutingPolicy)> = None;
+            for dev in &self.status.devices {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(15, 23, 42))
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(12.0, 10.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&dev.hostname).strong().size(14.0));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  •  {}  •  ↓ {}  ↑ {}",
+                                        dev.ip,
+                                        dev.mac,
+                                        DeviceInfo::format_rate(dev.rx_bps),
+                                        DeviceInfo::format_rate(dev.tx_bps)
+                                    ))
+                                    .size(11.5)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    for (pol, label, active_col) in [
+                                        (RoutingPolicy::Block, "Block", ACCENT_ROSE),
+                                        (RoutingPolicy::Direct, "Direct", ACCENT_AMBER),
+                                        (RoutingPolicy::Proxy, "Proxy", ACCENT_EMERALD),
+                                    ] {
+                                        let selected = dev.policy == pol;
+                                        let btn = egui::Button::new(
+                                            RichText::new(label).color(if selected {
+                                                Color32::WHITE
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                        )
+                                        .fill(if selected {
+                                            active_col
+                                        } else {
+                                            Color32::from_rgb(30, 41, 59)
+                                        });
+                                        if ui.add(btn).clicked() && !selected {
+                                            policy_change = Some((dev.ip, pol));
+                                        }
+                                    }
+                                },
+                            );
+                        });
+                    });
+                ui.add_space(6.0);
+            }
+
+            if let Some((ip, policy)) = policy_change {
+                if let DaemonResponse::Status(s) = self
+                    .backend
+                    .send(DaemonCommand::SetDevicePolicy { ip, policy })
+                {
+                    self.status = s;
+                }
+            }
+        });
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        // Startup & Automation Card
+        card_frame().show(ui, |ui| {
+            ui.label(RichText::new("Startup & Automation").size(16.0).strong());
+            ui.add_space(8.0);
+
+            if ui
+                .checkbox(
+                    &mut self.autostart_enabled,
+                    "Auto-launch ProxySpot silently at Windows login (no UAC prompt)",
+                )
+                .changed()
+            {
+                if let Err(e) = set_autostart(self.autostart_enabled, None) {
+                    self.show_toast(format!("Auto-launch failed: {}", e), true);
+                    self.autostart_enabled = is_autostart_enabled();
+                } else {
+                    self.show_toast("Startup preference updated.", false);
+                }
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.draft_config.auto_start_hotspot,
+                    "Automatically start hotspot when ProxySpot opens",
+                )
+                .changed()
+            {
+                self.save_config(false);
+            }
+        });
+
+        ui.add_space(14.0);
+
+        // Built-in App Updater Card
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("App Updates").size(16.0).strong());
+                    ui.label(RichText::new(&self.update_status).size(12.5).color(TEXT_MUTED));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.update_busy, egui::Button::new("Check for Updates"))
+                        .clicked()
+                    {
+                        self.trigger_update_check();
+                    }
+                    if let Some(info) = self.update_info.clone() {
+                        if info.update_available {
+                            if let Some(url) = info.download_url {
+                                if ui
+                                    .add_enabled(
+                                        !self.update_busy,
+                                        egui::Button::new(
+                                            RichText::new(format!("Install v{}", info.latest_version))
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT_SKY),
+                                    )
+                                    .clicked()
+                                {
+                                    self.trigger_update_install(url);
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+
+        ui.add_space(14.0);
+
+        // Diagnostics & Self-Healer Card
+        card_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Diagnostics & Hotspot Self-Healer").size(16.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new("Run Self-Healer").color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_EMERALD),
+                        )
+                        .clicked()
+                    {
+                        if let DaemonResponse::HealResult { actions, report } =
+                            self.backend.send(DaemonCommand::RunSelfHealer)
+                        {
+                            self.heal_log = actions;
+                            self.diagnostics = Some(report);
+                            self.show_toast("Self-Healer finished.", false);
+                        }
+                    }
+                    if ui.button("Refresh").clicked() {
+                        if let DaemonResponse::Diagnostics(d) =
+                            self.backend.send(DaemonCommand::RunDiagnostics)
+                        {
+                            self.diagnostics = Some(d);
+                        }
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            if !self.heal_log.is_empty() {
+                for line in &self.heal_log {
+                    ui.label(RichText::new(format!("• {}", line)).color(ACCENT_EMERALD_BRIGHT));
+                }
+                ui.add_space(6.0);
+            }
+
+            if let Some(ref diag) = self.diagnostics {
+                for check in &diag.checks {
+                    ui.horizontal(|ui| {
+                        let (badge, col) = if check.passed {
+                            ("PASS", ACCENT_EMERALD_BRIGHT)
+                        } else {
+                            ("WARN", ACCENT_AMBER)
+                        };
+                        ui.label(RichText::new(badge).strong().color(col));
+                        ui.label(RichText::new(&check.name).strong());
+                    });
+                    ui.label(RichText::new(&check.detail).size(11.5).color(TEXT_MUTED));
+                    ui.add_space(4.0);
+                }
+            }
+        });
     }
 }
 
@@ -742,10 +1156,12 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([840.0, 560.0])
-            .with_min_inner_size([720.0, 480.0])
+            .with_inner_size([900.0, 610.0])
+            .with_min_inner_size([780.0, 520.0])
             .with_title("ProxySpot — Zero-Config Transparent Proxy Hotspot"),
         ..Default::default()
     };
@@ -753,6 +1169,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "ProxySpot",
         options,
-        Box::new(|cc| Ok(Box::new(ProxySpotApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(ProxySpotApp::new(cc, start_minimized)))),
     )
 }

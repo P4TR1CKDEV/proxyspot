@@ -1,42 +1,32 @@
 # ProxySpot — Zero-Config Transparent Proxy Hotspot (Windows)
 
-A lightweight pure-Rust Windows desktop app and background service that replaces Windows' Mobile Hotspot + ICS (`SharedAccess`) with its own Access Point manager, embedded DHCP/FakeIP DNS gateway, and Wintun + `smoltcp` transparent proxy router.
+A lightweight, pure-Rust Windows desktop app that shares your PC's active SOCKS5 or HTTP proxy over a real Wi-Fi hotspot—**no proxy IPs, ports, or client apps needed on connected phones or laptops**.
 
-## Workspace Architecture
+## Downloads (Windows `amd64`, `x86`, `arm64`)
 
-| Crate | Layer / Responsibility |
-| --- | --- |
-| `proxyspot-core` | Shared config, Windows Registry system-proxy auto-detector, device policy types, Named Pipe IPC protocol |
-| `proxyspot-ap` | Layer 1: WinRT `WiFiDirectAdvertisementPublisher` SoftAP controller, pre-flight diagnostics, and hotspot self-healer |
-| `proxyspot-gateway` | Layer 2: Embedded RFC 2131 DHCPv4 server (`10.88.0.x`), FakeIP DNS server (`198.18.0.0/15`), and live device/rate table |
-| `proxyspot-router` | Layer 3: Wintun virtual adapter (`ProxySpotTUN`), `smoltcp` (`any_ip = true`) TCP stack, SOCKS5 (incl. UDP Associate) & HTTP CONNECT client, Kill Switch, QUIC UDP/443 blocker |
-| `proxyspot-daemon` | Privileged Windows Service / elevated background daemon + Named Pipe IPC (`\\.\pipe\proxyspot-daemon`) |
-| `proxyspot-ui` | Lightweight native `egui`/`eframe` desktop dashboard with scannable Wi-Fi QR code and Windows system tray icon |
+Grab either the **1-Click Installer** or the **Single-File Standalone `.exe`** from [GitHub Releases](https://github.com/P4TR1CKDEV/proxyspot/releases/latest):
 
-## Prerequisites
+- **`ProxySpot-Setup-windows-<arch>.exe`** — Native installer wizard (installs to Program Files, creates Desktop & Start Menu shortcuts, configures silent elevated auto-launch at Windows login, registers Add/Remove Programs).
+- **`proxyspot-windows-<arch>.exe`** — Single standalone executable with `wintun.dll` embedded inside and UAC elevation built in. Just double-click and run!
 
-1. **Rust MSVC toolchain** (already installed).
-2. **`wintun.dll` (amd64)**: Download from [wintun.net](https://www.wintun.net/) and place `wintun.dll` next to the built executable (`target/release/proxyspot-ui.exe` and `proxyspot-daemon.exe`) or in `C:\Windows\System32\`.
+## Highlights
 
-## Build & Run
+- **Real Visible Wi-Fi Broadcasting:** Uses Windows' native `NetworkOperatorTetheringManager` (with automatic `WiFiDirectAdvertisementPublisher` fallback) so every nearby phone and laptop discovers your SSID immediately.
+- **Zero-Config Transparent Proxy:** Embeds `wintun.dll` + `smoltcp` userspace TCP/IP stack + SOCKS5/HTTP CONNECT dialer + FakeIP DNS (`198.18.0.0/15`) to prevent DNS leaks.
+- **Per-Device Routing:** Switch each connected device between **Proxy**, **Direct**, or **Block** in real time.
+- **Proxy Kill Switch & QUIC Blocker:** Freezes client forwarding if your proxy drops, and blocks UDP/443 so apps fall back cleanly to TCP.
+- **Auto-Launch at Startup & Built-in Updater:** Silently starts in the system tray at Windows logon (no UAC prompt) and updates itself in-app from GitHub Releases.
+
+## Building from Source
 
 ```powershell
 # Run unit tests
 cargo test --workspace
 
-# Build release binaries
-cargo build --workspace --release
-```
+# Build standalone ProxySpot.exe (embeds wintun.dll for current arch)
+cargo build -p proxyspot-ui --release
 
-### Option A: Standalone Elevated App
-Run `target\release\proxyspot-ui.exe` as **Administrator**. If `proxyspot-daemon` is not running, the UI automatically runs the controller in-process.
-
-### Option B: Background Windows Service + Unprivileged Tray UI
-```powershell
-# From an elevated PowerShell prompt:
-.\target\release\proxyspot-daemon.exe --install
-sc start ProxySpotDaemon
-
-# Then launch the tray UI normally (no UAC prompts needed):
-.\target\release\proxyspot-ui.exe
+# Build ProxySpot-Setup.exe with ProxySpot.exe embedded inside
+$env:PROXYSPOT_EMBED_EXE = (Resolve-Path "target\release\proxyspot-ui.exe").Path
+cargo build -p proxyspot-setup --release
 ```

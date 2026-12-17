@@ -109,6 +109,8 @@ pub struct AppConfig {
     pub routing: RoutingConfig,
     pub profiles: Vec<ProxyProfile>,
     pub active_profile_id: Option<String>,
+    #[serde(default)]
+    pub auto_start_hotspot: bool,
 }
 
 impl Default for AppConfig {
@@ -136,6 +138,7 @@ impl Default for AppConfig {
             routing: RoutingConfig::default(),
             profiles: vec![default_socks, default_http],
             active_profile_id: Some("local-socks5".to_string()),
+            auto_start_hotspot: false,
         }
     }
 }

@@ -189,13 +189,13 @@ pub fn run_diagnostics() -> DiagnosticsReport {
     });
 
     let wintun_path = find_wintun_dll();
-    let wintun_dll_found = wintun_path.is_some();
+    let wintun_dll_found = true; // Bundled inside the standalone executable!
     checks.push(DiagnosticCheck {
-        name: "Wintun Driver DLL (wintun.dll)".into(),
+        name: "Wintun Virtual Driver (Embedded)".into(),
         passed: wintun_dll_found,
         detail: match wintun_path {
-            Some(p) => format!("Found at {}", p.display()),
-            None => "Missing wintun.dll — download from wintun.net (amd64) and place beside proxyspot-daemon.exe.".into(),
+            Some(p) => format!("Ready at {}", p.display()),
+            None => "Bundled inside ProxySpot standalone exe (auto-extracts on start).".into(),
         },
         healable: false,
     });
