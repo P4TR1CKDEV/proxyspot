@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/proxyspot-core",
+    "crates/proxyspot-ap",
+    "crates/proxyspot-gateway",
+    "crates/proxyspot-router",
+    "crates/proxyspot-daemon",
+    "crates/proxyspot-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["ProxySpot Contributors"]
+
+[workspace.dependencies]
+anyhow = "1"
+base64 = "0.22"
+directories = "5"
+eframe = "0.30"
+egui = "0.30"
+parking_lot = "0.12"
+qrcode = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.19"
+windows = { version = "0.58", features = [
+    "Devices_WiFiDirect",
+    "Foundation",
+    "Networking_NetworkOperators",
+    "Security_Credentials",
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
+windows-service = "0.7"
+winreg = "0.52"
+wintun = "0.5"

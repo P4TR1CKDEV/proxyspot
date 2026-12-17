@@ -1,0 +1,10 @@
+[package]
+name = "proxyspot-ap"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+proxyspot-core = { path = "../proxyspot-core" }
+tracing.workspace = true
+windows.workspace = true

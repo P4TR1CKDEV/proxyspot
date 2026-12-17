@@ -1,0 +1,12 @@
+pub mod config;
+pub mod device;
+pub mod ipc;
+pub mod sysproxy;
+
+pub use config::{AppConfig, HotspotConfig, ProxyProfile, ProxyProtocol, RoutingConfig};
+pub use device::{DeviceInfo, RoutingPolicy};
+pub use ipc::{
+    AdapterInfo, DaemonCommand, DaemonResponse, DiagnosticCheck, DiagnosticsReport, HotspotState,
+    ServiceStatusSnapshot, IPC_PIPE_NAME,
+};
+pub use sysproxy::{detect_windows_system_proxy, parse_proxy_spec};
