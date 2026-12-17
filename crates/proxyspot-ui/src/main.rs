@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
 use proxyspot_core::{
     check_for_update, download_and_apply_update, is_autostart_enabled, set_autostart, AppConfig,
     DaemonCommand, DaemonResponse, DeviceInfo, DiagnosticsReport, HotspotState, ProxyProfile,
-    ProxyProtocol, RoutingPolicy, ServiceStatusSnapshot, UpdateInfo,
+    ProxyProtocol, RoutingPolicy, ServiceStatusSnapshot, ShareMode, UpdateInfo,
 };
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -283,6 +283,11 @@ fn apply_modern_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+fn draw_status_dot(ui: &mut egui::Ui, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 4.5, color);
+}
+
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(BG_CARD)
@@ -423,24 +428,26 @@ impl eframe::App for ProxySpotApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new(format!("v{}  •  Standalone", APP_VERSION))
+                        RichText::new(format!("v{}  |  Standalone", APP_VERSION))
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
                     ui.add_space(4.0);
-                    let (dot, text) = if self.status.proxy_reachable {
+                    let (dot, text) = if self.draft_config.routing.share_mode == ShareMode::Direct {
+                        (ACCENT_SKY, "Direct Wi-Fi Mode")
+                    } else if self.status.proxy_reachable {
                         (ACCENT_EMERALD_BRIGHT, "Upstream Proxy Online")
                     } else {
                         (ACCENT_AMBER, "Proxy Idle / Checking")
                     };
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").color(dot));
+                        draw_status_dot(ui, dot);
                         ui.label(RichText::new(text).size(11.5).color(TEXT_MUTED));
                     });
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
-                            "↓ {}   ↑ {}",
+                            "Down {}   Up {}",
                             format_bytes(self.status.total_rx_bytes),
                             format_bytes(self.status.total_tx_bytes)
                         ))
@@ -498,7 +505,8 @@ impl eframe::App for ProxySpotApp {
                     }
                 }
 
-                // Toast / Error banner
+                // Toast / Error banner (deduplicated)
+                let toast_msg = self.toast.as_ref().map(|(m, _, _)| m.clone());
                 if let Some((ref msg, is_err, _)) = self.toast.clone() {
                     let accent = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD_BRIGHT };
                     egui::Frame::none()
@@ -516,7 +524,7 @@ impl eframe::App for ProxySpotApp {
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.small_button("✕").clicked() {
+                                        if ui.small_button("Dismiss").clicked() {
                                             self.toast = None;
                                         }
                                     },
@@ -524,20 +532,21 @@ impl eframe::App for ProxySpotApp {
                             });
                         });
                     ui.add_space(10.0);
-                }
-
-                if let Some(ref err) = self.status.last_error {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
-                        .stroke(Stroke::new(1.0_f32, ACCENT_ROSE))
-                        .rounding(Rounding::same(8.0))
-                        .inner_margin(Margin::symmetric(12.0, 8.0))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("Engine notice: {}", err)).color(ACCENT_ROSE),
-                            );
-                        });
-                    ui.add_space(10.0);
+                } else if let Some(ref err) = self.status.last_error {
+                    if toast_msg.as_deref() != Some(err.as_str()) {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(239, 68, 68, 26))
+                            .stroke(Stroke::new(1.0_f32, ACCENT_ROSE))
+                            .rounding(Rounding::same(8.0))
+                            .inner_margin(Margin::symmetric(12.0, 8.0))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("Engine notice: {}", err))
+                                        .color(ACCENT_ROSE),
+                                );
+                            });
+                        ui.add_space(10.0);
+                    }
                 }
 
                 egui::ScrollArea::vertical().show(ui, |ui| match self.page {
@@ -574,6 +583,8 @@ impl ProxySpotApp {
                     ui.label(
                         RichText::new(if is_active {
                             format!("Hotspot '{}' is Live", self.draft_config.hotspot.ssid)
+                        } else if self.draft_config.routing.share_mode == ShareMode::Direct {
+                            "Ready to Share Internet Over Wi-Fi (No Proxy)".into()
                         } else {
                             "Ready to Share Your Proxy Over Wi-Fi".into()
                         })
@@ -581,9 +592,11 @@ impl ProxySpotApp {
                         .strong(),
                     );
                     ui.label(
-                        RichText::new(
-                            "Join from any phone or laptop — no proxy IP, port, or client app required.",
-                        )
+                        RichText::new(if self.draft_config.routing.share_mode == ShareMode::Direct {
+                            "Standard Wi-Fi hotspot mode — shares your PC's direct internet connection."
+                        } else {
+                            "Join from any phone or laptop — no proxy IP, port, or client app required."
+                        })
                         .size(12.5)
                         .color(TEXT_MUTED),
                     );
@@ -625,13 +638,15 @@ impl ProxySpotApp {
         // Two-column layout: Wi-Fi Credentials + Instant QR
         ui.columns(2, |cols| {
             card_frame().show(&mut cols[0], |ui| {
+                ui.set_min_height(220.0);
                 ui.label(RichText::new("Wi-Fi Credentials").size(15.0).strong());
                 ui.add_space(8.0);
 
+                let field_w = (ui.available_width() - 8.0).max(140.0);
                 ui.label(RichText::new("Network Name (SSID)").size(12.0).color(TEXT_MUTED));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.draft_config.hotspot.ssid)
-                        .desired_width(f32::INFINITY),
+                        .desired_width(field_w),
                 );
                 ui.add_space(6.0);
 
@@ -641,10 +656,11 @@ impl ProxySpotApp {
                         .color(TEXT_MUTED),
                 );
                 ui.horizontal(|ui| {
+                    let pw_w = (ui.available_width() - 125.0).max(100.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.draft_config.hotspot.passphrase)
                             .password(!self.show_password)
-                            .desired_width(ui.available_width() - 105.0),
+                            .desired_width(pw_w),
                     );
                     if ui
                         .button(if self.show_password { "Hide" } else { "Show" })
@@ -659,18 +675,23 @@ impl ProxySpotApp {
                     }
                 });
 
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Save Wi-Fi Settings").clicked() {
                         self.save_config(false);
                     }
                     if let Some(ref iface) = self.status.ap_interface_name {
-                        ui.label(RichText::new(format!("Adapter: {}", iface)).size(11.0).color(TEXT_MUTED));
+                        ui.label(
+                            RichText::new(format!("Adapter: {}", iface))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                        );
                     }
                 });
             });
 
             card_frame().show(&mut cols[1], |ui| {
+                ui.set_min_height(220.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new("Scan to Join").size(15.0).strong());
                     ui.label(
@@ -678,15 +699,21 @@ impl ProxySpotApp {
                             .size(11.5)
                             .color(TEXT_MUTED),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                     if let Some(ref tex) = self.qr_texture {
-                        egui::Frame::none()
-                            .fill(Color32::WHITE)
-                            .rounding(Rounding::same(10.0))
-                            .inner_margin(Margin::same(6.0))
-                            .show(ui, |ui| {
-                                ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(155.0)));
-                            });
+                        // Fixed square container so the white QR border never stretches horizontally!
+                        ui.allocate_ui(Vec2::splat(164.0), |ui| {
+                            egui::Frame::none()
+                                .fill(Color32::WHITE)
+                                .rounding(Rounding::same(10.0))
+                                .inner_margin(Margin::same(6.0))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(Vec2::splat(152.0)),
+                                    );
+                                });
+                        });
                     }
                 });
             });
@@ -694,45 +721,74 @@ impl ProxySpotApp {
 
         ui.add_space(14.0);
 
-        // Upstream Proxy + Quick Controls Card
+        // Share Mode + Upstream Proxy Card
         card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(RichText::new("Active Upstream Proxy").size(15.0).strong());
+            let mut mode_changed = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Sharing Mode:").size(14.0).strong());
+                for (mode, label, color) in [
+                    (ShareMode::Proxy, "Transparent Proxy", ACCENT_EMERALD),
+                    (ShareMode::Direct, "Normal Wi-Fi (No Proxy)", ACCENT_SKY),
+                ] {
+                    let selected = self.draft_config.routing.share_mode == mode;
+                    let btn = egui::Button::new(
+                        RichText::new(label)
+                            .strong()
+                            .color(if selected { Color32::WHITE } else { TEXT_MUTED }),
+                    )
+                    .fill(if selected {
+                        color
+                    } else {
+                        Color32::from_rgb(30, 41, 59)
+                    });
+                    if ui.add(btn).clicked() && !selected {
+                        self.draft_config.routing.share_mode = mode;
+                        mode_changed = true;
+                    }
+                }
+            });
+            if mode_changed {
+                self.save_config(false);
+            }
+
+            if self.draft_config.routing.share_mode == ShareMode::Proxy {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
                     let label = self
                         .status
                         .active_proxy_label
                         .as_deref()
-                        .unwrap_or("No proxy selected — click Auto-Detect or configure one in Proxy & Routing");
+                        .unwrap_or("No proxy selected — click Auto-Detect or open Proxy & Routing");
+                    ui.label(RichText::new("Upstream Proxy:").size(12.5).color(TEXT_MUTED));
                     ui.label(RichText::new(label).size(12.5).color(ACCENT_EMERALD_BRIGHT));
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Auto-Detect System Proxy").clicked() {
                         self.detect_system_proxy();
                     }
                 });
-            });
+            }
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
 
             let mut changed = false;
             ui.horizontal_wrapped(|ui| {
-                if ui
-                    .checkbox(&mut self.draft_config.routing.kill_switch, "Proxy Kill Switch")
-                    .changed()
-                {
-                    changed = true;
-                }
-                if ui
-                    .checkbox(
-                        &mut self.draft_config.routing.block_quic_udp_443,
-                        "Block QUIC (UDP 443)",
-                    )
-                    .changed()
-                {
-                    changed = true;
+                if self.draft_config.routing.share_mode == ShareMode::Proxy {
+                    if ui
+                        .checkbox(&mut self.draft_config.routing.kill_switch, "Proxy Kill Switch")
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .checkbox(
+                            &mut self.draft_config.routing.block_quic_udp_443,
+                            "Block QUIC (UDP 443)",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
                 }
                 if ui
                     .checkbox(&mut self.autostart_enabled, "Auto-Launch on Windows Startup")
@@ -947,7 +1003,7 @@ impl ProxySpotApp {
                                 ui.label(RichText::new(&dev.hostname).strong().size(14.0));
                                 ui.label(
                                     RichText::new(format!(
-                                        "{}  •  {}  •  ↓ {}  ↑ {}",
+                                        "{}  |  {}  |  Down {}  Up {}",
                                         dev.ip,
                                         dev.mac,
                                         DeviceInfo::format_rate(dev.rx_bps),
@@ -1108,7 +1164,7 @@ impl ProxySpotApp {
 
             if !self.heal_log.is_empty() {
                 for line in &self.heal_log {
-                    ui.label(RichText::new(format!("• {}", line)).color(ACCENT_EMERALD_BRIGHT));
+                    ui.label(RichText::new(format!("- {}", line)).color(ACCENT_EMERALD_BRIGHT));
                 }
                 ui.add_space(6.0);
             }

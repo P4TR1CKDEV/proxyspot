@@ -36,8 +36,7 @@ pub struct StartedApInfo {
 /// 2. Fallback: WinRT `WiFiDirectAdvertisementPublisher` (Autonomous Group Owner + Legacy AP)
 ///    with verified `Started` state and active `ConnectionRequested` handler.
 pub struct SoftApController {
-    #[cfg(target_os = "windows")]
-    tethering_manager: Option<NetworkOperatorTetheringManager>,
+    tethering_active: bool,
     #[cfg(target_os = "windows")]
     publisher: Option<WiFiDirectAdvertisementPublisher>,
     #[cfg(target_os = "windows")]
@@ -57,8 +56,7 @@ impl Default for SoftApController {
 impl SoftApController {
     pub fn new() -> Self {
         Self {
-            #[cfg(target_os = "windows")]
-            tethering_manager: None,
+            tethering_active: false,
             #[cfg(target_os = "windows")]
             publisher: None,
             #[cfg(target_os = "windows")]
@@ -71,10 +69,8 @@ impl SoftApController {
     pub fn is_running(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            if let Some(ref mgr) = self.tethering_manager {
-                if let Ok(state) = mgr.TetheringOperationalState() {
-                    return state == TetheringOperationalState::On;
-                }
+            if self.tethering_active {
+                return true;
             }
             if let Some(ref pub_handle) = self.publisher {
                 if let Ok(status) = pub_handle.Status() {
@@ -132,70 +128,96 @@ impl SoftApController {
 
     #[cfg(target_os = "windows")]
     fn start_via_tethering_manager(&mut self, cfg: &HotspotConfig) -> Result<StartedApInfo> {
-        // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
-        let _ = std::process::Command::new("sc")
-            .args(["start", "icssvc"])
-            .output();
+        // WinRT IAsyncOperation::get() MUST NOT be called from a COM STA thread (like the egui/winit UI thread).
+        // Execute the WinRT TetheringManager setup on a fresh MTA worker thread!
+        let ssid = cfg.ssid.clone();
+        let passphrase = cfg.passphrase.clone();
 
-        let profile = NetworkInformation::GetInternetConnectionProfile()
-            .context("No active Windows internet connection profile found")?;
+        let iface = std::thread::Builder::new()
+            .name("proxyspot-tethering".into())
+            .spawn(move || -> Result<String> {
+                // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
+                let _ = std::process::Command::new("sc")
+                    .args(["start", "icssvc"])
+                    .output();
 
-        let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
-            .context("Failed to create NetworkOperatorTetheringManager")?;
+                let profile = NetworkInformation::GetInternetConnectionProfile()
+                    .context("No active Windows internet connection profile found")?;
 
-        // Configure custom SSID & WPA2 Passphrase
-        let ap_cfg = manager
-            .GetCurrentAccessPointConfiguration()
-            .context("Failed to read current AP configuration")?;
-        ap_cfg
-            .SetSsid(&HSTRING::from(&cfg.ssid))
-            .context("Failed to set AP SSID")?;
-        ap_cfg
-            .SetPassphrase(&HSTRING::from(&cfg.passphrase))
-            .context("Failed to set AP Passphrase")?;
-        manager
-            .ConfigureAccessPointAsync(&ap_cfg)
-            .context("ConfigureAccessPointAsync failed")?
-            .get()
-            .context("Applying SSID/Passphrase failed")?;
+                let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
+                    .context("Failed to create NetworkOperatorTetheringManager")?;
 
-        // Start broadcasting the real Wi-Fi SoftAP radio beacon
-        info!(
-            "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
-            cfg.ssid
-        );
-        let result = manager
-            .StartTetheringAsync()
-            .context("StartTetheringAsync call failed")?
-            .get()
-            .context("StartTetheringAsync wait failed")?;
+                // If already broadcasting, stop briefly before applying new SSID/passphrase.
+                if let Ok(state) = manager.TetheringOperationalState() {
+                    if state == TetheringOperationalState::On {
+                        if let Ok(op) = manager.StopTetheringAsync() {
+                            let _ = op.get();
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                        }
+                    }
+                }
 
-        let status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
-        if status != TetheringOperationStatus::Success {
-            return Err(anyhow!(
-                "Windows Mobile Hotspot radio failed to start (status: {:?}). Try running the Self-Healer.",
-                status
-            ));
-        }
+                // Configure custom SSID & WPA2 Passphrase
+                let ap_cfg = manager
+                    .GetCurrentAccessPointConfiguration()
+                    .context("Failed to read current AP configuration")?;
+                ap_cfg
+                    .SetSsid(&HSTRING::from(&ssid))
+                    .context("Failed to set AP SSID")?;
+                ap_cfg
+                    .SetPassphrase(&HSTRING::from(&passphrase))
+                    .context("Failed to set AP Passphrase")?;
+                manager
+                    .ConfigureAccessPointAsync(&ap_cfg)
+                    .context("ConfigureAccessPointAsync failed")?
+                    .get()
+                    .context("Applying SSID/Passphrase failed")?;
 
-        // Wait briefly for the virtual AP interface to come up
-        std::thread::sleep(std::time::Duration::from_millis(800));
-        let iface = find_wifi_direct_interface_name()
-            .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+                // Brief settle time before starting the radio beacon
+                std::thread::sleep(std::time::Duration::from_millis(250));
 
-        // Enable IPv4 forwarding on the virtual AP interface so Wintun can route traffic
-        let _ = std::process::Command::new("netsh")
-            .args([
-                "interface",
-                "ipv4",
-                "set",
-                "interface",
-                &iface,
-                "forwarding=enabled",
-            ])
-            .output();
+                info!(
+                    "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
+                    ssid
+                );
+                let result = manager
+                    .StartTetheringAsync()
+                    .context("StartTetheringAsync call failed")?
+                    .get()
+                    .context("StartTetheringAsync wait failed")?;
 
-        self.tethering_manager = Some(manager);
+                let status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+                if status != TetheringOperationStatus::Success {
+                    return Err(anyhow!(
+                        "Windows Mobile Hotspot radio failed to start (status: {:?}). Try running the Self-Healer.",
+                        status
+                    ));
+                }
+
+                // Wait briefly for the virtual AP interface to come up
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let iface = find_wifi_direct_interface_name()
+                    .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+
+                // Enable IPv4 forwarding on the virtual AP interface so Wintun can route traffic
+                let _ = std::process::Command::new("netsh")
+                    .args([
+                        "interface",
+                        "ipv4",
+                        "set",
+                        "interface",
+                        &iface,
+                        "forwarding=enabled",
+                    ])
+                    .output();
+
+                Ok(iface)
+            })
+            .context("Failed to spawn tethering worker thread")?
+            .join()
+            .map_err(|_| anyhow!("Tethering worker thread panicked"))??;
+
+        self.tethering_active = true;
         self.interface_name = Some(iface.clone());
         self.active_ssid = Some(cfg.ssid.clone());
 
@@ -318,10 +340,21 @@ impl SoftApController {
     pub fn stop(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            if let Some(mgr) = self.tethering_manager.take() {
-                if let Ok(op) = mgr.StopTetheringAsync() {
-                    let _ = op.get();
-                }
+            if self.tethering_active {
+                self.tethering_active = false;
+                // Run StopTetheringAsync().get() on an MTA worker thread (never STA UI thread).
+                let _ = std::thread::spawn(|| {
+                    if let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() {
+                        if let Ok(mgr) =
+                            NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
+                        {
+                            if let Ok(op) = mgr.StopTetheringAsync() {
+                                let _ = op.get();
+                            }
+                        }
+                    }
+                })
+                .join();
                 info!("Stopped Windows NetworkOperatorTetheringManager SoftAP");
             }
             if let Some(publisher) = self.publisher.take() {

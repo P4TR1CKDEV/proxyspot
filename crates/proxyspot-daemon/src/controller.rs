@@ -2,7 +2,7 @@ use parking_lot::{Mutex, RwLock};
 use proxyspot_ap::{run_diagnostics, run_self_healer, SoftApController};
 use proxyspot_core::{
     detect_windows_system_proxy, AppConfig, DaemonCommand, DaemonResponse, HotspotState,
-    ProxyProfile, RoutingConfig, RoutingPolicy, ServiceStatusSnapshot,
+    ProxyProfile, RoutingConfig, RoutingPolicy, ServiceStatusSnapshot, ShareMode,
 };
 use proxyspot_gateway::{DeviceTable, DhcpServer, DnsServer, FakeIpPool};
 use proxyspot_router::TransparentProxyEngine;
@@ -163,22 +163,26 @@ impl HotspotController {
             });
         }
 
-        // Layer 3: Wintun + smoltcp Transparent Proxy Engine
-        let engine = TransparentProxyEngine::new(
-            Arc::clone(&self.routing_cfg),
-            Arc::clone(&self.active_proxy),
-            self.devices.clone(),
-            self.fake_ip_pool.clone(),
-            Arc::clone(&self.proxy_reachable),
-        );
-        let engine_rx = shutdown_rx.clone();
-        let err_ref3 = Arc::clone(&self.last_error);
-        tokio::spawn(async move {
-            if let Err(e) = engine.run(engine_rx).await {
-                error!("TransparentProxyEngine error: {}", e);
-                *err_ref3.write() = Some(format!("Proxy engine: {}", e));
-            }
-        });
+        // Layer 3: Wintun + smoltcp Transparent Proxy Engine (only in Proxy ShareMode)
+        if cfg.routing.share_mode == ShareMode::Proxy {
+            let engine = TransparentProxyEngine::new(
+                Arc::clone(&self.routing_cfg),
+                Arc::clone(&self.active_proxy),
+                self.devices.clone(),
+                self.fake_ip_pool.clone(),
+                Arc::clone(&self.proxy_reachable),
+            );
+            let engine_rx = shutdown_rx.clone();
+            let err_ref3 = Arc::clone(&self.last_error);
+            tokio::spawn(async move {
+                if let Err(e) = engine.run(engine_rx).await {
+                    error!("TransparentProxyEngine error: {}", e);
+                    *err_ref3.write() = Some(format!("Proxy engine: {}", e));
+                }
+            });
+        } else {
+            info!("Direct Wi-Fi Sharing mode active — sharing internet directly without proxy.");
+        }
 
         *self.state.write() = HotspotState::Running;
         Ok(())
@@ -198,14 +202,21 @@ impl HotspotController {
         let cfg = self.config.read().clone();
         let proxy_reachable = self.proxy_reachable.load(Ordering::Relaxed);
         let mut state = *self.state.read();
-        if state == HotspotState::Running && cfg.routing.kill_switch && !proxy_reachable {
+        if state == HotspotState::Running
+            && cfg.routing.share_mode == ShareMode::Proxy
+            && cfg.routing.kill_switch
+            && !proxy_reachable
+        {
             state = HotspotState::KillSwitchTripped;
         }
-        let active_proxy_label = self
-            .active_proxy
-            .read()
-            .as_ref()
-            .map(|p| format!("{} ({})", p.name, p.protocol.as_str()));
+        let active_proxy_label = if cfg.routing.share_mode == ShareMode::Direct {
+            Some("Direct Wi-Fi Sharing (No Proxy)".to_string())
+        } else {
+            self.active_proxy
+                .read()
+                .as_ref()
+                .map(|p| format!("{} ({})", p.name, p.protocol.as_str()))
+        };
         let (total_rx_bytes, total_tx_bytes) = self.devices.totals();
 
         ServiceStatusSnapshot {

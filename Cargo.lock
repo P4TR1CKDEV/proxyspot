@@ -3005,7 +3005,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "proxyspot-ap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "proxyspot-core",
@@ -3015,7 +3015,7 @@ dependencies = [
 
 [[package]]
 name = "proxyspot-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -3029,7 +3029,7 @@ dependencies = [
 
 [[package]]
 name = "proxyspot-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "proxyspot-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "proxyspot-router"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -3072,7 +3072,7 @@ dependencies = [
 
 [[package]]
 name = "proxyspot-setup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "eframe",
@@ -3083,7 +3083,7 @@ dependencies = [
 
 [[package]]
 name = "proxyspot-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "eframe",

@@ -6,7 +6,9 @@ pub mod sysproxy;
 pub mod updater;
 
 pub use autostart::{is_autostart_enabled, set_autostart};
-pub use config::{AppConfig, HotspotConfig, ProxyProfile, ProxyProtocol, RoutingConfig};
+pub use config::{
+    AppConfig, HotspotConfig, ProxyProfile, ProxyProtocol, RoutingConfig, ShareMode,
+};
 pub use device::{DeviceInfo, RoutingPolicy};
 pub use ipc::{
     AdapterInfo, DaemonCommand, DaemonResponse, DiagnosticCheck, DiagnosticsReport, HotspotState,

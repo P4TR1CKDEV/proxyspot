@@ -181,7 +181,7 @@ impl eframe::App for SetupApp {
                 );
                 ui.label(
                     RichText::new(format!(
-                        "Zero-Config Transparent Proxy Hotspot  •  v{}",
+                        "Zero-Config Transparent Proxy Hotspot  |  v{}",
                         APP_VERSION
                     ))
                     .size(12.5)

@@ -78,8 +78,24 @@ impl HotspotConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ShareMode {
+    /// Share PC internet + transparently tunnel all hotspot traffic through the upstream proxy.
+    Proxy,
+    /// Share PC internet directly like a normal Wi-Fi hotspot (no proxy required).
+    Direct,
+}
+
+impl Default for ShareMode {
+    fn default() -> Self {
+        ShareMode::Proxy
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoutingConfig {
+    #[serde(default)]
+    pub share_mode: ShareMode,
     pub kill_switch: bool,
     pub block_quic_udp_443: bool,
     pub enable_fake_ip_dns: bool,
@@ -92,6 +108,7 @@ pub struct RoutingConfig {
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
+            share_mode: ShareMode::Proxy,
             kill_switch: true,
             block_quic_udp_443: true,
             enable_fake_ip_dns: true,
