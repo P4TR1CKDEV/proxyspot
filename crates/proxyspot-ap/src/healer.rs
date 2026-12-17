@@ -35,10 +35,35 @@ fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
     }
 }
 
+/// Re-enables any disabled `Microsoft Wi-Fi Direct Virtual Adapter*` PnP devices
+/// (Windows ProblemCode=22 / `CM_PROB_DISABLED`, which causes `StartTetheringAsync`
+/// to fail with `WiFiDeviceOff` even when the main Wi-Fi card is ON).
+pub fn heal_disabled_wifi_direct_pnp_devices() -> Result<String> {
+    let ps_script = r#"
+        $devs = Get-PnpDevice -Class Net -ErrorAction SilentlyContinue |
+            Where-Object { $_.FriendlyName -like '*Microsoft Wi-Fi Direct Virtual Adapter*' -and $_.Status -ne 'OK' }
+        $count = 0
+        foreach ($d in $devs) {
+            Enable-PnpDevice -InstanceId $d.InstanceId -Confirm:$false -ErrorAction SilentlyContinue
+            $count++
+        }
+        # Also ensure icssvc is running after re-enabling the virtual adapter(s)
+        if ($count -gt 0) {
+            Restart-Service -Name icssvc -Force -ErrorAction SilentlyContinue
+        }
+        Write-Output "Re-enabled $count disabled Microsoft Wi-Fi Direct Virtual Adapter PnP device(s)."
+    "#;
+    let out = run_cmd(
+        "powershell",
+        &["-NoProfile", "-NonInteractive", "-Command", ps_script],
+    )?;
+    Ok(out.trim().to_string())
+}
+
 /// Runs the built-in Hotspot Self-Healer:
-/// 1. Starts `WlanSvc` if stopped.
-/// 2. Stops any stale legacy hosted network.
-/// 3. Resets stuck Microsoft Wi-Fi Direct Virtual Adapters.
+/// 1. Starts `WlanSvc` & `icssvc` if stopped.
+/// 2. Re-enables any disabled `Microsoft Wi-Fi Direct Virtual Adapter*` PnP devices (ProblemCode 22).
+/// 3. Stops any stale legacy hosted network.
 pub fn run_self_healer() -> (Vec<String>, DiagnosticsReport) {
     let mut actions = Vec::new();
 
@@ -55,26 +80,26 @@ pub fn run_self_healer() -> (Vec<String>, DiagnosticsReport) {
         }
     }
 
+    match run_cmd("sc", &["start", "icssvc"]) {
+        Ok(_) => actions.push("Started Windows Mobile Hotspot Service (icssvc).".into()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("1056") || msg.to_ascii_lowercase().contains("already running") {
+                actions.push("icssvc is already running.".into());
+            } else {
+                actions.push(format!("icssvc check: {}", msg));
+            }
+        }
+    }
+
+    match heal_disabled_wifi_direct_pnp_devices() {
+        Ok(msg) => actions.push(msg),
+        Err(e) => actions.push(format!("PnP Wi-Fi Direct adapter heal skipped: {}", e)),
+    }
+
     match run_cmd("netsh", &["wlan", "stop", "hostednetwork"]) {
         Ok(_) => actions.push("Cleared any stale legacy hostednetwork state.".into()),
         Err(_) => actions.push("No stale legacy hostednetwork active.".into()),
-    }
-
-    // Bounce any stuck Microsoft Wi-Fi Direct Virtual Adapters via PowerShell.
-    let ps_script = r#"
-        $adapters = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
-            Where-Object { $_.InterfaceDescription -like '*Microsoft Wi-Fi Direct Virtual Adapter*' -and $_.Status -eq 'Disabled' }
-        foreach ($a in $adapters) {
-            Enable-NetAdapter -Name $a.Name -Confirm:$false -ErrorAction SilentlyContinue
-        }
-        Write-Output "Checked $($adapters.Count) disabled Wi-Fi Direct virtual adapter(s)."
-    "#;
-    match run_cmd(
-        "powershell",
-        &["-NoProfile", "-NonInteractive", "-Command", ps_script],
-    ) {
-        Ok(out) => actions.push(out.trim().to_string()),
-        Err(e) => actions.push(format!("Virtual adapter check skipped: {}", e)),
     }
 
     let report = run_diagnostics();

@@ -3,7 +3,9 @@ use proxyspot_core::HotspotConfig;
 use std::net::Ipv4Addr;
 use tracing::{info, warn};
 
-use crate::healer::{configure_ap_interface, find_wifi_direct_interface_name};
+use crate::healer::{
+    configure_ap_interface, find_wifi_direct_interface_name, heal_disabled_wifi_direct_pnp_devices,
+};
 
 #[cfg(target_os = "windows")]
 use windows::{
@@ -106,18 +108,25 @@ impl SoftApController {
         #[cfg(target_os = "windows")]
         {
             // Try Primary: Windows NetworkOperatorTetheringManager (guaranteed visible SSID beacon).
-            match self.start_via_tethering_manager(cfg) {
+            let tethering_err = match self.start_via_tethering_manager(cfg) {
                 Ok(info) => return Ok(info),
                 Err(e) => {
                     warn!(
-                        "NetworkOperatorTetheringManager unavailable ({}), falling back to WiFiDirectAdvertisementPublisher...",
+                        "NetworkOperatorTetheringManager failed ({}), falling back to WiFiDirectAdvertisementPublisher...",
                         e
                     );
+                    e.to_string()
                 }
-            }
+            };
 
             // Fallback: Direct Wi-Fi Direct Autonomous Group Owner SoftAP
-            self.start_via_wifi_direct(cfg)
+            self.start_via_wifi_direct(cfg).map_err(|wfd_err| {
+                anyhow!(
+                    "Hotspot failed ({}). Wi-Fi Direct fallback also failed ({}).",
+                    tethering_err,
+                    wfd_err
+                )
+            })
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -136,6 +145,12 @@ impl SoftApController {
         let iface = std::thread::Builder::new()
             .name("proxyspot-tethering".into())
             .spawn(move || -> Result<String> {
+                // Ensure any disabled Microsoft Wi-Fi Direct Virtual Adapters (ProblemCode 22)
+                // are re-enabled BEFORE starting the hotspot radio!
+                if let Ok(msg) = heal_disabled_wifi_direct_pnp_devices() {
+                    info!("Pre-flight PnP check: {}", msg);
+                }
+
                 // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
                 let _ = std::process::Command::new("sc")
                     .args(["start", "icssvc"])
@@ -180,16 +195,33 @@ impl SoftApController {
                     "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
                     ssid
                 );
-                let result = manager
+                let mut result = manager
                     .StartTetheringAsync()
                     .context("StartTetheringAsync call failed")?
                     .get()
                     .context("StartTetheringAsync wait failed")?;
 
-                let status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+                let mut status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+                if status == TetheringOperationStatus::WiFiDeviceOff
+                    || status == TetheringOperationStatus::OperationInProgress
+                {
+                    warn!(
+                        "StartTetheringAsync returned {:?} — healing disabled Wi-Fi Direct PnP adapters and retrying...",
+                        status
+                    );
+                    let _ = heal_disabled_wifi_direct_pnp_devices();
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    if let Ok(op) = manager.StartTetheringAsync() {
+                        if let Ok(retry_res) = op.get() {
+                            result = retry_res;
+                            status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+                        }
+                    }
+                }
+
                 if status != TetheringOperationStatus::Success {
                     return Err(anyhow!(
-                        "Windows Mobile Hotspot radio failed to start (status: {:?}). Try running the Self-Healer.",
+                        "Windows Mobile Hotspot returned {:?}. Try clicking 'Run Self-Healer' in Settings.",
                         status
                     ));
                 }
