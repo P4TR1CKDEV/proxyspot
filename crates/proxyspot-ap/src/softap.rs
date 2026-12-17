@@ -196,11 +196,20 @@ impl SoftApController {
             let tethering_err = match self.start_via_tethering_manager(cfg) {
                 Ok(info) => return Ok(info),
                 Err(e) => {
+                    let msg = e.to_string();
+                    // Never fall back to Wi-Fi Direct if TetheringManager is busy/transitioning,
+                    // because Wi-Fi Direct conflicts with active Windows Mobile Hotspot tethering.
+                    if msg.contains("OperationInProgress") || msg.contains("InTransition") {
+                        return Err(anyhow!(
+                            "Windows Mobile Hotspot is still transitioning ({}). Wait 2 seconds and click Start Hotspot again.",
+                            msg
+                        ));
+                    }
                     warn!(
                         "NetworkOperatorTetheringManager failed ({}), falling back to WiFiDirectAdvertisementPublisher...",
-                        e
+                        msg
                     );
-                    e.to_string()
+                    msg
                 }
             };
 
@@ -230,12 +239,6 @@ impl SoftApController {
         let iface = std::thread::Builder::new()
             .name("proxyspot-tethering".into())
             .spawn(move || -> Result<String> {
-                // Ensure any disabled Microsoft Wi-Fi Direct Virtual Adapters (ProblemCode 22)
-                // are re-enabled BEFORE starting the hotspot radio!
-                if let Ok(msg) = heal_disabled_wifi_direct_pnp_devices() {
-                    info!("Pre-flight PnP check: {}", msg);
-                }
-
                 // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
                 let _ = std::process::Command::new("sc")
                     .args(["start", "icssvc"])
@@ -247,72 +250,119 @@ impl SoftApController {
                 let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
                     .context("Failed to create NetworkOperatorTetheringManager")?;
 
-                // If already broadcasting, stop briefly before applying new SSID/passphrase.
-                if let Ok(state) = manager.TetheringOperationalState() {
-                    if state == TetheringOperationalState::On {
-                        if let Ok(op) = manager.StopTetheringAsync() {
-                            let _ = op.get();
-                            std::thread::sleep(std::time::Duration::from_millis(300));
+                // Helper: wait up to 6s if Windows Mobile Hotspot is currently InTransition.
+                let wait_until_settled = |mgr: &NetworkOperatorTetheringManager| {
+                    for _ in 0..20 {
+                        match mgr.TetheringOperationalState() {
+                            Ok(TetheringOperationalState::InTransition) => {
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                            }
+                            _ => break,
                         }
                     }
-                }
+                };
 
-                // Configure custom SSID & WPA2 Passphrase
+                wait_until_settled(&manager);
+
                 let ap_cfg = manager
                     .GetCurrentAccessPointConfiguration()
                     .context("Failed to read current AP configuration")?;
-                ap_cfg
-                    .SetSsid(&HSTRING::from(&ssid))
-                    .context("Failed to set AP SSID")?;
-                ap_cfg
-                    .SetPassphrase(&HSTRING::from(&passphrase))
-                    .context("Failed to set AP Passphrase")?;
-                manager
-                    .ConfigureAccessPointAsync(&ap_cfg)
-                    .context("ConfigureAccessPointAsync failed")?
-                    .get()
-                    .context("Applying SSID/Passphrase failed")?;
+                let cur_ssid = ap_cfg.Ssid().map(|h| h.to_string()).unwrap_or_default();
+                let cur_pass = ap_cfg.Passphrase().map(|h| h.to_string()).unwrap_or_default();
+                let config_matches = cur_ssid == ssid && cur_pass == passphrase;
 
-                // Brief settle time before starting the radio beacon
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                // If hotspot is ALREADY On with the exact same SSID & password, attach cleanly!
+                if let Ok(TetheringOperationalState::On) = manager.TetheringOperationalState() {
+                    if config_matches {
+                        info!(
+                            "Windows Mobile Hotspot is already broadcasting '{}' — attaching directly.",
+                            ssid
+                        );
+                        let iface = find_wifi_direct_interface_name()
+                            .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+                        return Ok(iface);
+                    }
+                    // Otherwise stop cleanly and wait until Off before reconfiguring.
+                    if let Ok(op) = manager.StopTetheringAsync() {
+                        let _ = op.get();
+                    }
+                    wait_until_settled(&manager);
+                }
+
+                // Only call ConfigureAccessPointAsync if SSID or passphrase actually changed.
+                if !config_matches {
+                    ap_cfg
+                        .SetSsid(&HSTRING::from(&ssid))
+                        .context("Failed to set AP SSID")?;
+                    ap_cfg
+                        .SetPassphrase(&HSTRING::from(&passphrase))
+                        .context("Failed to set AP Passphrase")?;
+                    manager
+                        .ConfigureAccessPointAsync(&ap_cfg)
+                        .context("ConfigureAccessPointAsync failed")?
+                        .get()
+                        .context("Applying SSID/Passphrase failed")?;
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
 
                 info!(
                     "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
                     ssid
                 );
-                let mut result = manager
-                    .StartTetheringAsync()
-                    .context("StartTetheringAsync call failed")?
-                    .get()
-                    .context("StartTetheringAsync wait failed")?;
 
-                let mut status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
-                if status == TetheringOperationStatus::WiFiDeviceOff
-                    || status == TetheringOperationStatus::OperationInProgress
-                {
-                    warn!(
-                        "StartTetheringAsync returned {:?} — healing disabled Wi-Fi Direct PnP adapters and retrying...",
-                        status
-                    );
-                    let _ = heal_disabled_wifi_direct_pnp_devices();
-                    std::thread::sleep(std::time::Duration::from_millis(1500));
-                    if let Ok(op) = manager.StartTetheringAsync() {
-                        if let Ok(retry_res) = op.get() {
-                            result = retry_res;
-                            status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
-                        }
+                // Retry cleanly up to 3 times if Windows reports OperationInProgress or WiFiDeviceOff.
+                let mut last_status = TetheringOperationStatus::Unknown;
+                for attempt in 1..=3 {
+                    wait_until_settled(&manager);
+                    if let Ok(TetheringOperationalState::On) = manager.TetheringOperationalState() {
+                        last_status = TetheringOperationStatus::Success;
+                        break;
+                    }
+
+                    let result = manager
+                        .StartTetheringAsync()
+                        .context("StartTetheringAsync call failed")?
+                        .get()
+                        .context("StartTetheringAsync wait failed")?;
+
+                    last_status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+                    if last_status == TetheringOperationStatus::Success {
+                        break;
+                    }
+
+                    if last_status == TetheringOperationStatus::WiFiDeviceOff {
+                        warn!(
+                            "Attempt {}: StartTetheringAsync returned WiFiDeviceOff — healing disabled Wi-Fi Direct PnP adapters...",
+                            attempt
+                        );
+                        let _ = heal_disabled_wifi_direct_pnp_devices();
+                        std::thread::sleep(std::time::Duration::from_millis(1800));
+                    } else if last_status == TetheringOperationStatus::OperationInProgress {
+                        warn!(
+                            "Attempt {}: StartTetheringAsync returned OperationInProgress — waiting for Windows to settle...",
+                            attempt
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(1200));
+                    } else {
+                        break;
                     }
                 }
 
-                if status != TetheringOperationStatus::Success {
-                    return Err(anyhow!(
-                        "Windows Mobile Hotspot returned {:?}. Try clicking 'Run Self-Healer' in Settings.",
-                        status
-                    ));
+                if last_status != TetheringOperationStatus::Success {
+                    // One final check in case it finished transitioning to On.
+                    if !matches!(
+                        manager.TetheringOperationalState(),
+                        Ok(TetheringOperationalState::On)
+                    ) {
+                        return Err(anyhow!(
+                            "Windows Mobile Hotspot returned {:?}. Try clicking 'Run Self-Healer' in Settings.",
+                            last_status
+                        ));
+                    }
                 }
 
                 // Wait briefly for the virtual AP interface to come up
-                std::thread::sleep(std::time::Duration::from_millis(800));
+                std::thread::sleep(std::time::Duration::from_millis(600));
                 let iface = find_wifi_direct_interface_name()
                     .unwrap_or_else(|| "Local Area Connection* 1".to_string());
 
