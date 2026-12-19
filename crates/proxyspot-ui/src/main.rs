@@ -685,6 +685,14 @@ impl ProxySpotApp {
                     }
                 });
 
+                #[cfg(target_os = "linux")]
+                {
+                    ui.label(RichText::new("Wi-Fi interface (blank for auto)").size(12.0).color(TEXT_MUTED));
+                    let mut nic = self.draft_config.hotspot.preferred_adapter.clone().unwrap_or_default();
+                    if ui.text_edit_singleline(&mut nic).changed() {
+                        self.draft_config.hotspot.preferred_adapter = (!nic.is_empty()).then_some(nic);
+                    }
+                }
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Save Wi-Fi Settings").clicked() {

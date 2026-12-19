@@ -1,6 +1,6 @@
 #!/bin/bash
 # Embedded by the Linux service. All user input arrives as argv or stdin.
-set -euo pipefail
+set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 state=/run/proxyspot
@@ -84,7 +84,7 @@ route_clients() {
 if [[ $1 == stop ]]; then stop; exit; fi
 nic=$2
 [[ $nic =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]] || exit 1
-trap 'stop' ERR
+trap 'trap - ERR; stop' ERR
 if [[ $1 == test-route ]]; then
     guard
     route_clients
@@ -115,6 +115,6 @@ if [[ $3 == proxy ]]; then
     dnsmasq --conf-file=/dev/null --interface="$nic" --except-interface=lo --bind-interfaces \
         --port=0 --dhcp-authoritative --dhcp-range=10.88.0.10,10.88.0.250,255.255.255.0,1h \
         --dhcp-option=3,10.88.0.1 --dhcp-option=6,198.18.0.2 \
-        --pid-file="$state/dhcp.pid" --dhcp-leasefile="$state/leases" --leasefile-ro \
+        --pid-file="$state/dhcp.pid" --dhcp-leasefile="$state/leases" --leasefile-ro --dhcp-script=/bin/true \
         --user=nobody
 fi

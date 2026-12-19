@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ProxySpot
+Comment=Share a proxy over Wi-Fi
+Icon=proxyspot
+Exec=proxyspot
+Terminal=false
+Categories=Network;Utility;

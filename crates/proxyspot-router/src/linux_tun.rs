@@ -1,36 +1,67 @@
 use anyhow::{ensure, Context, Result};
 use proxyspot_core::RoutingConfig;
-use std::{fs::OpenOptions, io::{Read,Write}, net::Ipv4Addr, os::{fd::AsRawFd,unix::fs::OpenOptionsExt},process::Command};
-use tokio::{io::unix::AsyncFd,sync::{mpsc,watch},task::JoinHandle};
+use std::{
+    fs::OpenOptions,
+    io::{Read, Write},
+    net::Ipv4Addr,
+    os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
+    process::Command,
+};
+use tokio::{
+    io::unix::AsyncFd,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
 
 // Only hotspot ingress uses this device. Host sockets (including the upstream
 // proxy connection) keep using the main routing table.
 pub struct TunBridge {
     pub rx_from_tun: mpsc::Receiver<Vec<u8>>,
     pub tx_to_tun: mpsc::Sender<Vec<u8>>,
-    pub index:u32,
+    pub index: u32,
     worker: JoinHandle<()>,
 }
 
 impl TunBridge {
-    pub fn start(_: &RoutingConfig, _: Option<Ipv4Addr>, mut stop:watch::Receiver<bool>) -> Result<Self> {
-        let file = OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK)
-            .open("/dev/net/tun").context("Open Linux TUN device")?;
+    pub fn start(
+        _: &RoutingConfig,
+        _: Option<Ipv4Addr>,
+        mut stop: watch::Receiver<bool>,
+    ) -> Result<Self> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/dev/net/tun")
+            .context("Open Linux TUN device")?;
         // The kernel expects a zero-filled ifreq and writes the interface name back.
-        let mut req:libc::ifreq = unsafe{std::mem::zeroed()};
-        for (dst,src) in req.ifr_name.iter_mut().zip(b"pstun0") { *dst = *src as _; }
-        req.ifr_ifru.ifru_flags = (libc::IFF_TUN|libc::IFF_NO_PI|libc::IFF_TUN_EXCL) as _;
-        let rc = unsafe {libc::ioctl(file.as_raw_fd(),libc::TUNSETIFF as _,&mut req)};
-        if rc < 0 { return Err(std::io::Error::last_os_error()).context("Create pstun0 (requires CAP_NET_ADMIN)"); }
-        ensure!(Command::new("ip").args(["link","set","dev","pstun0","mtu","1500","up"]).status()?.success(),"Cannot bring up pstun0");
-        let index = std::fs::read_to_string("/sys/class/net/pstun0/ifindex")?.trim().parse()?;
+        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (dst, src) in req.ifr_name.iter_mut().zip(b"pstun0") {
+            *dst = *src as _;
+        }
+        req.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as _;
+        let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::TUNSETIFF as _, &mut req) };
+        if rc < 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("Create pstun0 (requires CAP_NET_ADMIN)");
+        }
+        ensure!(
+            Command::new("ip")
+                .args(["link", "set", "dev", "pstun0", "mtu", "1500", "up"])
+                .status()?
+                .success(),
+            "Cannot bring up pstun0"
+        );
+        let index = std::fs::read_to_string("/sys/class/net/pstun0/ifindex")?
+            .trim()
+            .parse()?;
         let tun = AsyncFd::new(file)?;
-        let (rx,rx_from_tun)=mpsc::channel(2048);
-        let (tx_to_tun,mut tx)=mpsc::channel::<Vec<u8>>(2048);
-        let worker=tokio::spawn(async move {
-            let mut buf=[0u8; 2048];
+        let (rx, rx_from_tun) = mpsc::channel(2048);
+        let (tx_to_tun, mut tx) = mpsc::channel::<Vec<u8>>(2048);
+        let worker = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
             loop {
-                tokio::select!{
+                tokio::select! {
                     _ = stop.changed()=>break,
                     result=tun.async_io(tokio::io::Interest::READABLE,|mut f| f.read(&mut buf))=>{
                         match result {
@@ -49,9 +80,16 @@ impl TunBridge {
                 }
             }
         });
-        Ok(Self{rx_from_tun,tx_to_tun,index,worker})
+        Ok(Self {
+            rx_from_tun,
+            tx_to_tun,
+            index,
+            worker,
+        })
     }
 }
 impl Drop for TunBridge {
-    fn drop(&mut self) {self.worker.abort();}
+    fn drop(&mut self) {
+        self.worker.abort();
+    }
 }

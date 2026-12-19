@@ -1,4 +1,6 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::Context;
 use proxyspot_daemon::{run_ipc_server, HotspotController};
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -38,16 +40,18 @@ fn run_service() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let tx_for_handler = shutdown_tx.clone();
 
-    let status_handle = service_control_handler::register(SERVICE_NAME, move |control_event| {
-        match control_event {
-            ServiceControl::Stop | ServiceControl::Shutdown => {
-                let _ = tx_for_handler.send(true);
-                ServiceControlHandlerResult::NoError
-            }
-            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-            _ => ServiceControlHandlerResult::NotImplemented,
-        }
-    })?;
+    let status_handle =
+        service_control_handler::register(
+            SERVICE_NAME,
+            move |control_event| match control_event {
+                ServiceControl::Stop | ServiceControl::Shutdown => {
+                    let _ = tx_for_handler.send(true);
+                    ServiceControlHandlerResult::NoError
+                }
+                ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+                _ => ServiceControlHandlerResult::NotImplemented,
+            },
+        )?;
 
     status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -99,7 +103,10 @@ fn install_service() -> Result<()> {
     if !status.success() {
         anyhow::bail!("sc create failed (run as Administrator)");
     }
-    println!("Installed Windows service '{}'. Start it with: sc start {}", SERVICE_NAME, SERVICE_NAME);
+    println!(
+        "Installed Windows service '{}'. Start it with: sc start {}",
+        SERVICE_NAME, SERVICE_NAME
+    );
     Ok(())
 }
 
@@ -117,28 +124,26 @@ fn uninstall_service() -> Result<()> {
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
 
     #[cfg(windows)]
     {
-    let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--install") {
-        return install_service();
+        let args: Vec<String> = std::env::args().collect();
+        if args.iter().any(|a| a == "--install") {
+            return install_service();
+        }
+        if args.iter().any(|a| a == "--uninstall") {
+            return uninstall_service();
+        }
+        if args.iter().any(|a| a == "--service") {
+            service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+                .context("Failed to start Windows service dispatcher")?;
+            return Ok(());
+        }
     }
-    if args.iter().any(|a| a == "--uninstall") {
-        return uninstall_service();
-    }
-    if args.iter().any(|a| a == "--service") {
-        service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-            .context("Failed to start Windows service dispatcher")?;
-        return Ok(());
-    }
-
-    }
-    #[cfg(target_os="linux")]
+    #[cfg(target_os = "linux")]
     if std::env::args().any(|a| a == "--cleanup") {
         return proxyspot_ap::cleanup();
     }
@@ -152,9 +157,9 @@ fn main() -> Result<()> {
 
         let tx_ctrlc = shutdown_tx.clone();
         tokio::spawn(async move {
-            #[cfg(target_os="linux")]
+            #[cfg(target_os = "linux")]
             {
-                use tokio::signal::unix::{signal,SignalKind};
+                use tokio::signal::unix::{signal, SignalKind};
                 let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
                 tokio::select! { _ = tokio::signal::ctrl_c()=>{}, _ = term.recv()=>{} }
             }

@@ -1,0 +1,33 @@
+[Unit]
+Description=ProxySpot wireless sharing service
+After=NetworkManager.service
+Requires=NetworkManager.service
+
+[Service]
+Type=simple
+User=root
+Group=proxyspot
+RuntimeDirectory=proxyspot
+RuntimeDirectoryMode=0750
+StateDirectory=proxyspot
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/lib/proxyspot/proxyspot-daemon --cleanup
+ExecStart=/usr/lib/proxyspot/proxyspot-daemon
+ExecStopPost=/usr/lib/proxyspot/proxyspot-daemon --cleanup
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=60
+KillMode=mixed
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictRealtime=yes
+LockPersonality=yes
+Environment=PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=multi-user.target
