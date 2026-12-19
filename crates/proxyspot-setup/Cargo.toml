@@ -8,4 +8,6 @@ anyhow.workspace = true
 eframe.workspace = true
 egui.workspace = true
 proxyspot-core = { path = "../proxyspot-core" }
+
+[target.'cfg(windows)'.dependencies]
 winreg.workspace = true

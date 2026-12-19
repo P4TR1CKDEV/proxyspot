@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg_attr(target_os = "linux", path="linux_backend.rs")]
 mod backend;
 mod qr;
 mod tray;
@@ -84,9 +85,12 @@ impl ProxySpotApp {
         let mut backend = BackendClient::new();
         let status = match backend.send(DaemonCommand::GetStatus) {
             DaemonResponse::Status(s) => s,
-            _ => ServiceStatusSnapshot {
+            response => ServiceStatusSnapshot {
                 state: HotspotState::Stopped,
-                last_error: None,
+                last_error: match response {
+                    DaemonResponse::Error(e) => Some(e),
+                    _ => None,
+                },
                 active_proxy_label: None,
                 proxy_reachable: false,
                 ap_interface_name: None,
@@ -137,7 +141,7 @@ impl ProxySpotApp {
         app.trigger_update_check();
 
         // Optional auto-start hotspot on launch
-        if app.draft_config.auto_start_hotspot {
+        if app.draft_config.auto_start_hotspot && app.status.state == HotspotState::Stopped && app.status.last_error.is_none() {
             app.toggle_hotspot();
         }
 
@@ -177,8 +181,13 @@ impl ProxySpotApp {
     }
 
     fn refresh_status(&mut self) {
-        if let DaemonResponse::Status(s) = self.backend.send(DaemonCommand::GetStatus) {
-            self.status = s;
+        match self.backend.send(DaemonCommand::GetStatus) {
+            DaemonResponse::Status(s) => self.status = s,
+            DaemonResponse::Error(e) => {
+                self.status.state = HotspotState::Error;
+                self.status.last_error = Some(e);
+            }
+            _ => {}
         }
         self.last_poll = Instant::now();
     }
@@ -237,11 +246,11 @@ impl ProxySpotApp {
                 self.draft_config.profiles.insert(0, prof.clone());
                 self.draft_config.active_profile_id = Some(id);
                 self.save_config(true);
-                self.show_toast(format!("Hooked Windows system proxy: {}", prof.addr()), false);
+                self.show_toast(format!("Hooked system proxy: {}", prof.addr()), false);
             }
             DaemonResponse::DetectedProxy(None) => {
                 self.show_toast(
-                    "No active Windows system proxy found. Enable your proxy app or select a profile below.",
+                    "No active system proxy found. Enable your proxy app or select a profile below.",
                     true,
                 );
             }
@@ -429,7 +438,7 @@ impl eframe::App for ProxySpotApp {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new(format!("v{}  |  Standalone", APP_VERSION))
+                        RichText::new(format!("v{}  |  {}", APP_VERSION, if self.backend.is_using_daemon() {"Service"} else {"Standalone"}))
                             .size(11.0)
                             .color(TEXT_MUTED),
                     );
@@ -792,7 +801,7 @@ impl ProxySpotApp {
                     }
                 }
                 if ui
-                    .checkbox(&mut self.autostart_enabled, "Auto-Launch on Windows Startup")
+                    .checkbox(&mut self.autostart_enabled, "Launch at login")
                     .changed()
                 {
                     if let Err(e) = set_autostart(self.autostart_enabled, None) {
@@ -801,7 +810,7 @@ impl ProxySpotApp {
                     } else {
                         self.show_toast(
                             if self.autostart_enabled {
-                                "ProxySpot will auto-launch silently at Windows login."
+                                "ProxySpot will launch at login."
                             } else {
                                 "Auto-launch disabled."
                             },
@@ -821,7 +830,7 @@ impl ProxySpotApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Upstream Proxy Profiles").size(16.0).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Auto-Detect Windows Proxy").clicked() {
+                    if ui.button("Detect System Proxy").clicked() {
                         self.detect_system_proxy();
                     }
                 });
@@ -831,7 +840,7 @@ impl ProxySpotApp {
             if ui
                 .checkbox(
                     &mut self.draft_config.routing.auto_hook_system_proxy,
-                    "Prefer Windows proxy when available",
+                    "Prefer system proxy when available",
                 )
                 .changed()
             {
@@ -1078,7 +1087,7 @@ impl ProxySpotApp {
             if ui
                 .checkbox(
                     &mut self.autostart_enabled,
-                    "Auto-launch ProxySpot silently at Windows login (no UAC prompt)",
+                    "Launch ProxySpot at login",
                 )
                 .changed()
             {
@@ -1119,6 +1128,8 @@ impl ProxySpotApp {
                     }
                     if let Some(info) = self.update_info.clone() {
                         if info.update_available {
+                            #[cfg(target_os = "linux")]
+                            ui.hyperlink_to("Linux packages", &info.release_url);
                             if let Some(url) = info.download_url {
                                 if ui
                                     .add_enabled(
@@ -1225,7 +1236,7 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let start_minimized = std::env::args().any(|a| a == "--minimized");
+    let start_minimized = cfg!(windows) && std::env::args().any(|a| a == "--minimized");
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

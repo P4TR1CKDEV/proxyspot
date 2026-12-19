@@ -199,12 +199,18 @@ impl HotspotController {
 
         // Layer 2: Embedded DHCP+DNS (Wi-Fi Direct mode) OR live Windows Tethering client poller
         if ap_info.managed_by_tethering {
+            #[cfg(target_os="linux")]
+            let interface = ap_info.interface_name.clone();
             let devices_poller = self.devices.clone();
             let mut poll_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
+                    #[cfg(windows)]
+                    let source = tunnel;
+                    #[cfg(target_os="linux")]
+                    let source = interface.clone();
                     let clients =
-                        tokio::task::spawn_blocking(move || poll_tethering_clients(tunnel))
+                        tokio::task::spawn_blocking(move || poll_tethering_clients(source))
                             .await
                             .unwrap_or_default();
                     let tuples: Vec<([u8; 6], Ipv4Addr, String)> = clients

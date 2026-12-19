@@ -3,6 +3,9 @@ use crate::device::{DeviceInfo, RoutingPolicy};
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
+#[cfg(target_os="linux")]
+pub const IPC_PIPE_NAME: &str = "/run/proxyspot/control.sock";
+#[cfg(windows)]
 pub const IPC_PIPE_NAME: &str = r"\\.\pipe\proxyspot-daemon";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

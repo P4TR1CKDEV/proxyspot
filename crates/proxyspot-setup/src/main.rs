@@ -1,4 +1,15 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows,not(debug_assertions)), windows_subsystem = "windows")]
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("On Linux install the ProxySpot system package.");
+}
+
+#[cfg(windows)]
+fn main() -> eframe::Result<()> { installer::run() }
+
+#[cfg(windows)]
+mod installer {
 
 use anyhow::{anyhow, Context, Result};
 use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
@@ -347,7 +358,7 @@ fn register_uninstall_entry(
     Ok(())
 }
 
-fn main() -> eframe::Result<()> {
+pub fn run() -> eframe::Result<()> {
     let uninstall_mode = std::env::args().any(|a| a == "--uninstall");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -366,4 +377,5 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(SetupApp::new(cc, uninstall_mode)))),
     )
+}
 }

@@ -8,10 +8,15 @@ anyhow.workspace = true
 eframe.workspace = true
 egui.workspace = true
 proxyspot-core = { path = "../proxyspot-core" }
-proxyspot-daemon = { path = "../proxyspot-daemon" }
 qrcode.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+proxyspot-daemon = { path = "../proxyspot-daemon" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"

@@ -24,7 +24,9 @@ pub fn detect_windows_system_proxy() -> Option<ProxyProfile> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        None
+        ["ALL_PROXY","all_proxy","HTTPS_PROXY","https_proxy","HTTP_PROXY","http_proxy"]
+            .iter().filter_map(|name| std::env::var(name).ok())
+            .find_map(|s|parse_proxy_spec(&s.replace("socks5h://","socks5://")))
     }
 }
 
@@ -54,23 +56,23 @@ pub fn parse_proxy_spec(spec: &str) -> Option<ProxyProfile> {
             }
         }
         if let Some(addr) = socks_candidate {
-            return build_profile("sys-socks5", "Windows System Proxy (SOCKS5)", ProxyProtocol::Socks5, addr);
+            return build_profile("sys-socks5", "System Proxy (SOCKS5)", ProxyProtocol::Socks5, addr);
         }
         if let Some(addr) = http_candidate {
-            return build_profile("sys-http", "Windows System Proxy (HTTP)", ProxyProtocol::Http, addr);
+            return build_profile("sys-http", "System Proxy (HTTP)", ProxyProtocol::Http, addr);
         }
         return None;
     }
 
     if let Some(rest) = trimmed.strip_prefix("socks5://").or_else(|| trimmed.strip_prefix("socks://")) {
-        return build_profile("sys-socks5", "Windows System Proxy (SOCKS5)", ProxyProtocol::Socks5, rest);
+        return build_profile("sys-socks5", "System Proxy (SOCKS5)", ProxyProtocol::Socks5, rest);
     }
     if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) {
-        return build_profile("sys-http", "Windows System Proxy (HTTP)", ProxyProtocol::Http, rest);
+        return build_profile("sys-http", "System Proxy (HTTP)", ProxyProtocol::Http, rest);
     }
 
     // Default bare host:port in Windows Internet Settings is HTTP CONNECT.
-    build_profile("sys-http", "Windows System Proxy", ProxyProtocol::Http, trimmed)
+    build_profile("sys-http", "System Proxy", ProxyProtocol::Http, trimmed)
 }
 
 fn build_profile(id: &str, name: &str, protocol: ProxyProtocol, raw_addr: &str) -> Option<ProxyProfile> {

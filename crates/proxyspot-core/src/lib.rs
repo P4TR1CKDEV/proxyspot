@@ -1,3 +1,4 @@
+#[cfg_attr(target_os="linux", path="linux_autostart.rs")]
 pub mod autostart;
 pub mod config;
 pub mod device;

@@ -16,6 +16,8 @@ pub struct AppTray {
 
 impl AppTray {
     pub fn try_new() -> Option<Self> {
+        #[cfg(target_os="linux")]
+        gtk::init().ok()?;
         let menu = Menu::new();
         let show = MenuItem::new("Show ProxySpot Dashboard", true, None);
         let toggle = MenuItem::new("Start / Stop Hotspot", true, None);
@@ -46,6 +48,8 @@ impl AppTray {
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
+        #[cfg(target_os="linux")]
+        while gtk::events_pending() { gtk::main_iteration_do(false); }
         let ev = MenuEvent::receiver().try_recv().ok()?;
         if ev.id == self.id_show {
             Some(TrayAction::ShowWindow)

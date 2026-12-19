@@ -16,9 +16,9 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info};
 
 use crate::proxy_client::{connect_direct, connect_tcp, probe_proxy, Socks5UdpSession, TargetAddr};
-use crate::wintun_iface::WintunBridge;
+use crate::TunBridge;
 
-/// Virtual IP-layer device feeding `smoltcp` from/to Wintun packet queues.
+/// Virtual IP-layer device feeding `smoltcp` from/to TUN packet queues.
 struct VirtualTunDevice {
     rx_queue: VecDeque<Vec<u8>>,
     tx_queue: VecDeque<Vec<u8>>,
@@ -156,7 +156,7 @@ struct ActiveTcpFlow {
 }
 
 /// Layer 3 Transparent Proxy Engine:
-/// Reads raw IPv4 packets from Wintun, answers UDP/53 DNS queries directly in-TUN
+/// Reads raw IPv4 packets from TUN, answers UDP/53 DNS queries directly in-TUN
 /// with FakeIPs (`198.18.0.0/15`), enforces per-device Proxy/Direct/Block policy,
 /// enforces the Proxy Kill Switch & QUIC UDP/443 block, and terminates TCP flows via
 /// `smoltcp` (`any_ip = true`) into the upstream SOCKS5/HTTP CONNECT proxy.
@@ -192,7 +192,7 @@ impl TransparentProxyEngine {
         }
     }
 
-    pub async fn prepare(&self, shutdown: watch::Receiver<bool>) -> Result<WintunBridge> {
+    pub async fn prepare(&self, shutdown: watch::Receiver<bool>) -> Result<TunBridge> {
         let cfg = self.routing_cfg.read().clone();
         let mut profile = self
             .active_proxy
@@ -213,14 +213,14 @@ impl TransparentProxyEngine {
             profile.addr()
         );
         *self.active_proxy.write() = Some(profile);
-        let bridge = WintunBridge::start(&cfg, Some(ip), shutdown)?;
+        let bridge = TunBridge::start(&cfg, Some(ip), shutdown)?;
         self.proxy_reachable.store(true, Ordering::Relaxed);
         Ok(bridge)
     }
 
     pub async fn run(
         mut self,
-        mut bridge: WintunBridge,
+        mut bridge: TunBridge,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<()> {
         let cfg_snapshot = self.routing_cfg.read().clone();
@@ -259,7 +259,7 @@ impl TransparentProxyEngine {
         let mut flows: HashMap<FlowKey, ActiveTcpFlow> = HashMap::new();
         let mut tick = tokio::time::interval(std::time::Duration::from_millis(5));
 
-        info!("TransparentProxyEngine (Wintun + smoltcp any_ip + In-TUN FakeIP DNS) started");
+        info!("TransparentProxyEngine (TUN + smoltcp any_ip + In-TUN FakeIP DNS) started");
 
         loop {
             tokio::select! {
@@ -281,7 +281,7 @@ impl TransparentProxyEngine {
             }
 
             self.pump(&mut iface, &mut device, &mut sockets, &mut flows);
-            // Flush outbound packets (both smoltcp TCP replies and in-TUN FakeIP DNS replies) back into Wintun
+            // Flush outbound packets (both smoltcp TCP replies and in-TUN FakeIP DNS replies) back into TUN
             iface.poll(SmolInstant::now(), &mut device, &mut sockets);
             while let Some(tx_pkt) = device.tx_queue.pop_front() {
                 let _ = bridge.tx_to_tun.try_send(tx_pkt);

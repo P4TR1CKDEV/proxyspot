@@ -7,4 +7,6 @@ edition.workspace = true
 anyhow.workspace = true
 proxyspot-core = { path = "../proxyspot-core" }
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
 windows.workspace = true

@@ -1,11 +1,15 @@
 use anyhow::{Context, Result};
 use proxyspot_daemon::{run_ipc_server, HotspotController};
+#[cfg(windows)]
 use std::ffi::OsString;
+#[cfg(windows)]
 use std::process::Command;
 use std::sync::Arc;
+#[cfg(windows)]
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing::{error, info};
+#[cfg(windows)]
 use windows_service::{
     define_windows_service,
     service::{
@@ -16,16 +20,20 @@ use windows_service::{
     service_dispatcher,
 };
 
+#[cfg(windows)]
 const SERVICE_NAME: &str = "ProxySpotDaemon";
 
+#[cfg(windows)]
 define_windows_service!(ffi_service_main, windows_service_main);
 
+#[cfg(windows)]
 fn windows_service_main(_arguments: Vec<OsString>) {
     if let Err(e) = run_service() {
         error!("ProxySpot Windows service error: {}", e);
     }
 }
 
+#[cfg(windows)]
 fn run_service() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let tx_for_handler = shutdown_tx.clone();
@@ -73,6 +81,7 @@ fn run_service() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn install_service() -> Result<()> {
     let exe = std::env::current_exe().context("Cannot resolve daemon exe path")?;
     let bin_path = format!("\"{}\" --service", exe.display());
@@ -94,6 +103,7 @@ fn install_service() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn uninstall_service() -> Result<()> {
     let _ = Command::new("sc").args(["stop", SERVICE_NAME]).status();
     let status = Command::new("sc").args(["delete", SERVICE_NAME]).status()?;
@@ -112,6 +122,8 @@ fn main() -> Result<()> {
         )
         .init();
 
+    #[cfg(windows)]
+    {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--install") {
         return install_service();
@@ -125,6 +137,12 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    }
+    #[cfg(target_os="linux")]
+    if std::env::args().any(|a| a == "--cleanup") {
+        return proxyspot_ap::cleanup();
+    }
+
     // Default: foreground elevated daemon mode
     info!("Running ProxySpot daemon in foreground mode (Ctrl+C to exit)");
     let rt = tokio::runtime::Runtime::new()?;
@@ -134,8 +152,15 @@ fn main() -> Result<()> {
 
         let tx_ctrlc = shutdown_tx.clone();
         tokio::spawn(async move {
+            #[cfg(target_os="linux")]
+            {
+                use tokio::signal::unix::{signal,SignalKind};
+                let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+                tokio::select! { _ = tokio::signal::ctrl_c()=>{}, _ = term.recv()=>{} }
+            }
+            #[cfg(windows)]
             let _ = tokio::signal::ctrl_c().await;
-            info!("Ctrl+C received, shutting down daemon...");
+            info!("Shutdown requested, shutting down daemon...");
             let _ = tx_ctrlc.send(true);
         });
 

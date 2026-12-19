@@ -176,6 +176,10 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
+        #[cfg(target_os="linux")]
+        if let Some(dir) = std::env::var_os("STATE_DIRECTORY") {
+            return PathBuf::from(dir).join("config.json");
+        }
         if let Some(dirs) = ProjectDirs::from("com", "ProxySpot", "ProxySpot") {
             dirs.config_dir().join("config.json")
         } else {
@@ -199,6 +203,16 @@ impl AppConfig {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
+        #[cfg(target_os="linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::io::Write;
+            let temp = path.with_extension("tmp");
+            let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temp)?;
+            file.write_all(json.as_bytes())?;
+            std::fs::rename(temp,path)?;
+        }
+        #[cfg(windows)]
         std::fs::write(path, json)?;
         Ok(())
     }

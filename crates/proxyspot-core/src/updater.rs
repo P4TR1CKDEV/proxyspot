@@ -1,7 +1,9 @@
 use crate::{AppConfig, ProxyProtocol};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
+#[cfg(windows)]
 use std::io::Read;
+#[cfg(windows)]
 use std::process::Command;
 
 pub const GITHUB_REPO: &str = "P4TR1CKDEV/proxyspot";
@@ -129,11 +131,7 @@ pub fn check_for_update(current_version: &str, cfg: &AppConfig) -> Result<Update
         .assets
         .iter()
         .find(|a| a.name.eq_ignore_ascii_case(&expected_exe))
-        .or_else(|| {
-            rel.assets
-                .iter()
-                .find(|a| a.name.to_ascii_lowercase().contains(arch) && a.name.ends_with(".exe"))
-        })
+        .filter(|_| cfg!(windows))
         .map(|a| a.browser_download_url.clone());
 
     let latest_clean = rel.tag_name.trim_start_matches('v').to_string();
@@ -151,6 +149,12 @@ pub fn check_for_update(current_version: &str, cfg: &AppConfig) -> Result<Update
 
 /// Downloads the new standalone `.exe` and launches a tiny detached PowerShell swapper
 /// that replaces the current executable once it exits and restarts ProxySpot.
+#[cfg(target_os="linux")]
+pub fn download_and_apply_update(_: &str, _: &AppConfig) -> Result<()> {
+    anyhow::bail!("Install the Linux update from GitHub Releases")
+}
+
+#[cfg(windows)]
 pub fn download_and_apply_update(download_url: &str, cfg: &AppConfig) -> Result<()> {
     let current_exe = std::env::current_exe().context("Cannot resolve current exe path")?;
     let temp_new = std::env::temp_dir().join("ProxySpot-update-new.exe");
@@ -197,6 +201,7 @@ pub fn download_and_apply_update(download_url: &str, cfg: &AppConfig) -> Result<
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
     #[test]
     fn update_check_and_download_use_the_selected_http_proxy() {
         use std::io::{BufRead, BufReader, Write};
