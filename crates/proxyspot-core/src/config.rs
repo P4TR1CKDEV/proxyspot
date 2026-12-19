@@ -36,7 +36,7 @@ impl ProxyProfile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotspotConfig {
     pub ssid: String,
     pub passphrase: String,
@@ -50,7 +50,15 @@ pub struct HotspotConfig {
 impl Default for HotspotConfig {
     fn default() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            ssid: "ProxySpot".to_owned(),
+            #[cfg(target_os = "linux")]
+            passphrase: std::fs::read_to_string("/proc/sys/kernel/random/uuid")
+                .map(|s| s.trim().replace('-', "").chars().take(16).collect())
+                .unwrap_or_default(),
+            #[cfg(windows)]
             ssid: "ProxySpot-5G".to_string(),
+            #[cfg(windows)]
             passphrase: "ProxySpot123!".to_string(),
             gateway_ip: Ipv4Addr::new(10, 88, 0, 1),
             subnet_mask: Ipv4Addr::new(255, 255, 255, 0),
@@ -163,7 +171,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn resolved_proxy(&self) -> Option<ProxyProfile> {
         if self.routing.auto_hook_system_proxy {
-            if let Some(profile) = crate::detect_windows_system_proxy() {
+            if let Some(profile) = crate::detect_system_proxy() {
                 return Some(profile);
             }
         }
@@ -176,7 +184,7 @@ impl AppConfig {
     }
 
     pub fn config_path() -> PathBuf {
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         if let Some(dir) = std::env::var_os("STATE_DIRECTORY") {
             return PathBuf::from(dir).join("config.json");
         }
@@ -203,14 +211,19 @@ impl AppConfig {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_string_pretty(self)?;
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         {
-            use std::os::unix::fs::OpenOptionsExt;
             use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
             let temp = path.with_extension("tmp");
-            let mut file = std::fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&temp)?;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&temp)?;
             file.write_all(json.as_bytes())?;
-            std::fs::rename(temp,path)?;
+            std::fs::rename(temp, path)?;
         }
         #[cfg(windows)]
         std::fs::write(path, json)?;

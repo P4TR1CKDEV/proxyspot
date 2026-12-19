@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows,not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg_attr(target_os = "linux", path="linux_backend.rs")]
 mod backend;
@@ -198,6 +198,8 @@ impl ProxySpotApp {
             .send(DaemonCommand::UpdateConfig(self.draft_config.clone()))
         {
             DaemonResponse::Status(s) => {
+                #[cfg(target_os = "linux")]
+                { self.draft_config = s.config.clone(); }
                 self.status = s;
                 if !silent {
                     self.show_toast("Settings saved.", false);

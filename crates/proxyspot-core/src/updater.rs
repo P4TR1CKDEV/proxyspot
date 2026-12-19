@@ -76,7 +76,7 @@ fn update_agent(cfg: &AppConfig) -> Result<ureq::Agent> {
         .timeout_read(std::time::Duration::from_secs(60));
     // The stock loopback profiles are examples until a user selects one.
     let profile = if cfg.routing.auto_hook_system_proxy {
-        crate::detect_windows_system_proxy().or_else(|| {
+        crate::detect_system_proxy().or_else(|| {
             cfg.active_profile()
                 .filter(|p| !AppConfig::default().profiles.contains(p))
                 .cloned()

@@ -1,6 +1,6 @@
-use anyhow::Result;
 #[cfg(windows)]
 use anyhow::Context;
+use anyhow::Result;
 use proxyspot_daemon::{run_ipc_server, HotspotController};
 #[cfg(windows)]
 use std::ffi::OsString;
@@ -10,7 +10,9 @@ use std::sync::Arc;
 #[cfg(windows)]
 use std::time::Duration;
 use tokio::sync::watch;
-use tracing::{error, info};
+#[cfg(windows)]
+use tracing::error;
+use tracing::info;
 #[cfg(windows)]
 use windows_service::{
     define_windows_service,
@@ -151,7 +153,7 @@ fn main() -> Result<()> {
     // Default: foreground elevated daemon mode
     info!("Running ProxySpot daemon in foreground mode (Ctrl+C to exit)");
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let controller = Arc::new(HotspotController::new());
 
@@ -169,11 +171,9 @@ fn main() -> Result<()> {
             let _ = tx_ctrlc.send(true);
         });
 
-        if let Err(e) = run_ipc_server(Arc::clone(&controller), shutdown_rx).await {
-            error!("IPC server error: {}", e);
-        }
+        let result = run_ipc_server(Arc::clone(&controller), shutdown_rx).await;
         controller.stop_hotspot().await;
+        result
     });
-
-    Ok(())
+    result
 }

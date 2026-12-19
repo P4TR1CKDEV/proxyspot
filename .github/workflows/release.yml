@@ -1,4 +1,4 @@
-name: Build & Release Windows Multi-Arch
+name: Build and release Windows and Linux
 
 on:
   push:
@@ -10,6 +10,11 @@ permissions:
   contents: write
 
 jobs:
+  linux:
+    uses: ./.github/workflows/linux.yml
+    permissions:
+      contents: read
+
   build:
     name: Build Windows (${{ matrix.arch_name }})
     runs-on: ${{ matrix.runner }}
@@ -42,14 +47,14 @@ jobs:
       - name: Build standalone ProxySpot.exe (${{ matrix.target }})
         shell: pwsh
         run: |
-          cargo build -p proxyspot-ui --release --target ${{ matrix.target }}
+          cargo build --locked -p proxyspot-ui --release --target ${{ matrix.target }}
 
       - name: Build ProxySpot-Setup.exe with embedded standalone payload (${{ matrix.target }})
         shell: pwsh
         run: |
           $uiExe = (Resolve-Path "target\${{ matrix.target }}\release\proxyspot-ui.exe").Path
           $env:PROXYSPOT_EMBED_EXE = $uiExe
-          cargo build -p proxyspot-setup --release --target ${{ matrix.target }}
+          cargo build --locked -p proxyspot-setup --release --target ${{ matrix.target }}
 
       - name: Stage standalone & setup executables
         shell: pwsh
@@ -66,7 +71,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, linux]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -76,8 +81,23 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Verify complete release and create checksums
+        working-directory: artifacts
+        run: |
+          for arch in amd64 arm64 x86; do
+            test -s "proxyspot-windows-$arch.exe"
+            test -s "ProxySpot-Setup-windows-$arch.exe"
+          done
+          for arch in amd64 arm64; do
+            for ext in deb rpm AppImage; do
+              test -s "proxyspot-linux-$arch.$ext"
+            done
+          done
+          sha256sum *.exe *.deb *.rpm *.AppImage > SHA256SUMS
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: artifacts/*.exe
+          fail_on_unmatched_files: true
+          files: artifacts/*

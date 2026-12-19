@@ -5,6 +5,7 @@ machine=$(uname -m)
 version=$(awk -F'"' '/^version = "/ {print $2;exit}' Cargo.toml)
 root=$(mktemp -d)
 pkg=$root/package
+source_dir=$PWD
 out=$PWD/dist
 base=$out/proxyspot-linux-$arch
 mkdir -p "$out"
@@ -56,7 +57,7 @@ Version: $version
 Release: 1
 Summary: ProxySpot Wi-Fi proxy sharing desktop and service
 License: MIT
-Requires: NetworkManager-wifi, iw, nftables, iproute, dnsmasq, systemd, gtk3, libxdo, libglvnd-glx, libxkbcommon
+Requires: NetworkManager-wifi, iw, nftables, iproute, dnsmasq, systemd, gtk3, libxdo, libappindicator-gtk3, libglvnd-glx, libxkbcommon
 Requires(pre): shadow-utils
 %description
 Share a proxy over Wi-Fi with ProxySpot.
@@ -86,7 +87,7 @@ rpm -qp --queryformat '%{ARCH} %{VERSION}\n' "$base.rpm"
 cd "$root"
 install -m644 "$pkg/usr/share/applications/proxyspot.desktop" AppDir/
 install -m644 "$pkg/usr/share/icons/hicolor/scalable/apps/proxyspot.svg" AppDir/
-install -m755 /src/packaging/linux/install-service.sh AppDir/
+install -m755 "$source_dir/packaging/linux/install-service.sh" AppDir/
 cat >AppDir/AppRun <<'EOF'
 #!/bin/sh
 exec "$APPDIR/usr/bin/proxyspot" "$@"

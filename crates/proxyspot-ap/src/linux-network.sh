@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 state=/run/proxyspot
-cd "$state"
+
 
 stop() {
     rm -f -- pass
@@ -81,6 +81,34 @@ route_clients() {
     ip -4 route get 198.18.0.2 from 10.88.0.10 iif "$nic" | grep -w pstun0 >/dev/null
 }
 
+start_dhcp() {
+    # DHCP only. DNS packets go to the embedded FakeIP responder through pstun0.
+    dnsmasq --conf-file=/dev/null --interface="$nic" --except-interface=lo --bind-interfaces \
+        --port=0 --dhcp-authoritative --dhcp-range=10.88.0.10,10.88.0.250,255.255.255.0,1h \
+        --dhcp-option=3,10.88.0.1 --dhcp-option=6,198.18.0.2 \
+        --pid-file="$state/dhcp.pid" --dhcp-leasefile="$state/leases" --leasefile-ro --dhcp-script=/bin/true \
+        --user=nobody
+}
+
+make_profile() {
+    profile=(type wifi ifname "$nic" con-name "ProxySpot-$uuid" \
+    connection.uuid "$uuid" connection.autoconnect no 802-11-wireless.ssid "$ssid" \
+    802-11-wireless.mode ap 802-11-wireless.band bg \
+    802-11-wireless-security.key-mgmt wpa-psk 802-11-wireless-security.proto rsn \
+    802-11-wireless-security.psk-flags 2 ipv4.method "$method" ipv4.addresses 10.88.0.1/24 \
+    ipv4.never-default yes ipv6.method disabled)
+}
+
+if [[ $1 == test-profile ]]; then
+    nic=wlan0
+    ssid="Test Hotspot"
+    uuid=$(cat /proc/sys/kernel/random/uuid)
+    method=$2
+    make_profile
+    nmcli --offline connection add "${profile[@]}"
+    exit
+fi
+cd "$state"
 if [[ $1 == stop ]]; then stop; exit; fi
 nic=$2
 [[ $nic =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,14}$ ]] || exit 1
@@ -88,6 +116,7 @@ trap 'trap - ERR; stop' ERR
 if [[ $1 == test-route ]]; then
     guard
     route_clients
+    start_dhcp
     exit
 fi
 [[ $1 == start ]]
@@ -100,21 +129,13 @@ if [[ $3 == proxy ]]; then
     guard
 fi
 uuid=$(cat /proc/sys/kernel/random/uuid)
+ssid=$4
+make_profile
 echo "$uuid" >connection
-nmcli -w 10 connection add save no type wifi ifname "$nic" con-name "ProxySpot-$uuid" \
-    connection.uuid "$uuid" connection.autoconnect no 802-11-wireless.ssid "$4" \
-    802-11-wireless.mode ap 802-11-wireless.band bg \
-    802-11-wireless-security.key-mgmt wpa-psk 802-11-wireless-security.proto rsn \
-    802-11-wireless-security.psk-flags 2 ipv4.method "$method" ipv4.addresses 10.88.0.1/24 \
-    ipv4.never-default yes ipv6.method disabled
+nmcli -w 10 connection add save no "${profile[@]}"
 nmcli -w 30 connection up uuid "$uuid" ifname "$nic" passwd-file "$state/pass"
 rm -f -- pass
 if [[ $3 == proxy ]]; then
     route_clients
-    # DHCP only. DNS packets go to the embedded FakeIP responder through pstun0.
-    dnsmasq --conf-file=/dev/null --interface="$nic" --except-interface=lo --bind-interfaces \
-        --port=0 --dhcp-authoritative --dhcp-range=10.88.0.10,10.88.0.250,255.255.255.0,1h \
-        --dhcp-option=3,10.88.0.1 --dhcp-option=6,198.18.0.2 \
-        --pid-file="$state/dhcp.pid" --dhcp-leasefile="$state/leases" --leasefile-ro --dhcp-script=/bin/true \
-        --user=nobody
+    start_dhcp
 fi

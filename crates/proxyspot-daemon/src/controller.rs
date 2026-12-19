@@ -1,8 +1,8 @@
 use parking_lot::{Mutex, RwLock};
 use proxyspot_ap::{poll_tethering_clients, run_diagnostics, run_self_healer, SoftApController};
 use proxyspot_core::{
-    detect_windows_system_proxy, AppConfig, DaemonCommand, DaemonResponse, HotspotState,
-    ProxyProfile, RoutingConfig, RoutingPolicy, ServiceStatusSnapshot, ShareMode,
+    detect_system_proxy, AppConfig, DaemonCommand, DaemonResponse, HotspotState, ProxyProfile,
+    RoutingConfig, RoutingPolicy, ServiceStatusSnapshot, ShareMode,
 };
 use proxyspot_gateway::{DeviceTable, DhcpServer, DnsServer, FakeIpPool};
 use proxyspot_router::TransparentProxyEngine;
@@ -38,6 +38,12 @@ impl Default for HotspotController {
 impl HotspotController {
     pub fn new() -> Self {
         let config = AppConfig::load_or_default();
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("STATE_DIRECTORY").is_some() && !AppConfig::config_path().exists() {
+            if let Err(e) = config.save() {
+                warn!("Could not save initial Linux settings: {e}");
+            }
+        }
         let routing_cfg = config.routing.clone();
         let initial_proxy = config.resolved_proxy();
         let devices = DeviceTable::new();
@@ -85,7 +91,8 @@ impl HotspotController {
                 let resolved = new_cfg.resolved_proxy();
                 let old = self.config.read().clone();
                 let restart = *self.state.read() == HotspotState::Running
-                    && (old.routing.share_mode != new_cfg.routing.share_mode
+                    && (old.hotspot != new_cfg.hotspot
+                        || old.routing.share_mode != new_cfg.routing.share_mode
                         || (new_cfg.routing.share_mode == ShareMode::Proxy
                             && (old.active_profile() != new_cfg.active_profile()
                                 || old.routing.auto_hook_system_proxy
@@ -119,7 +126,7 @@ impl HotspotController {
                 DaemonResponse::HealResult { actions, report }
             }
             DaemonCommand::DetectSystemProxy => {
-                let detected = detect_windows_system_proxy();
+                let detected = detect_system_proxy();
                 DaemonResponse::DetectedProxy(detected)
             }
         }
@@ -199,7 +206,7 @@ impl HotspotController {
 
         // Layer 2: Embedded DHCP+DNS (Wi-Fi Direct mode) OR live Windows Tethering client poller
         if ap_info.managed_by_tethering {
-            #[cfg(target_os="linux")]
+            #[cfg(target_os = "linux")]
             let interface = ap_info.interface_name.clone();
             let devices_poller = self.devices.clone();
             let mut poll_rx = shutdown_rx.clone();
@@ -207,7 +214,7 @@ impl HotspotController {
                 loop {
                     #[cfg(windows)]
                     let source = tunnel;
-                    #[cfg(target_os="linux")]
+                    #[cfg(target_os = "linux")]
                     let source = interface.clone();
                     let clients =
                         tokio::task::spawn_blocking(move || poll_tethering_clients(source))

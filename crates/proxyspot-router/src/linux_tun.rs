@@ -55,7 +55,9 @@ impl TunBridge {
         let index = std::fs::read_to_string("/sys/class/net/pstun0/ifindex")?
             .trim()
             .parse()?;
-        let tun = AsyncFd::new(file)?;
+        // SAFETY: AsyncFd owns this nonblocking file. Its descriptor is never
+        // replaced, closed separately or exposed to the packet engine.
+        let tun = unsafe { AsyncFd::register(file)? };
         let (rx, rx_from_tun) = mpsc::channel(2048);
         let (tx_to_tun, mut tx) = mpsc::channel::<Vec<u8>>(2048);
         let worker = tokio::spawn(async move {

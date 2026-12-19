@@ -6,6 +6,24 @@ mount -t sysfs sysfs /sys
 mkdir -p /run/proxyspot
 mount -t tmpfs tmpfs /run/proxyspot
 network=crates/proxyspot-ap/src/linux-network.sh
+export STATE_DIRECTORY=/run/proxyspot
+umask 077
+target/release/proxyspot-daemon &
+daemon=$!
+for _ in {1..50}; do [[ -S /run/proxyspot/control.sock ]] && break; sleep .1; done
+python3 - <<'PY'
+import json,os,socket
+path="/run/proxyspot/control.sock"
+assert os.stat(path).st_mode & 0o777 == 0o660
+with socket.socket(socket.AF_UNIX) as client:
+    client.connect(path)
+    client.sendall(b'"GetStatus"\n')
+    status=json.loads(client.makefile().readline())["Status"]
+    assert status["state"]=="Stopped"
+    print("Service IPC passed")
+PY
+kill -TERM "$daemon"
+wait "$daemon"
 ip link set lo up
 ip netns add phone
 trap 'ip netns del phone; kill ${engine:-} ${server:-} 2>/dev/null || true' EXIT
@@ -48,6 +66,7 @@ engine=$!
 for _ in {1..50}; do [[ -d /sys/class/net/pstun0 ]] && break; sleep .1; done
 ip link show pstun0
 bash "$network" test-route wlan-test
+kill -0 "$(cat /run/proxyspot/dhcp.pid)"
 ip route get 198.18.0.2 | grep -w uplink
 ip netns exec phone python3 - <<'PY'
 import socket

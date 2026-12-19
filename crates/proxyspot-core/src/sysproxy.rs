@@ -1,8 +1,7 @@
 use crate::config::{ProxyProfile, ProxyProtocol};
 
-/// Reads the current Windows user's system proxy from the Registry:
-/// `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`.
-pub fn detect_windows_system_proxy() -> Option<ProxyProfile> {
+/// Read the current desktop proxy. The system service uses the saved profile.
+pub fn detect_system_proxy() -> Option<ProxyProfile> {
     #[cfg(target_os = "windows")]
     {
         use winreg::enums::HKEY_CURRENT_USER;
@@ -24,10 +23,61 @@ pub fn detect_windows_system_proxy() -> Option<ProxyProfile> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        ["ALL_PROXY","all_proxy","HTTPS_PROXY","https_proxy","HTTP_PROXY","http_proxy"]
-            .iter().filter_map(|name| std::env::var(name).ok())
-            .find_map(|s|parse_proxy_spec(&s.replace("socks5h://","socks5://")))
+        if std::env::var_os("STATE_DIRECTORY").is_some() {
+            return None;
+        }
+        [
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .filter(|s| {
+            !s.contains("://")
+                || ["http://", "socks5://", "socks5h://", "socks://"]
+                    .iter()
+                    .any(|scheme| s.starts_with(scheme))
+        })
+        .find_map(|s| parse_proxy_spec(&s.replace("socks5h://", "socks5://")))
+        .or_else(gnome_proxy)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn gnome_proxy() -> Option<ProxyProfile> {
+    fn get(name: &str, key: &str) -> Option<String> {
+        let out = std::process::Command::new("gsettings")
+            .args(["get", name, key])
+            .output()
+            .ok()?;
+        out.status.success().then(|| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('\'')
+                .to_string()
+        })
+    }
+    if get("org.gnome.system.proxy", "mode")? != "manual" {
+        return None;
+    }
+    for kind in ["socks", "https", "http"] {
+        let schema = format!("org.gnome.system.proxy.{kind}");
+        let Some(host) = get(&schema, "host").filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(port) = get(&schema, "port").filter(|s| s != "0") else {
+            continue;
+        };
+        let scheme = if kind == "socks" { "socks5" } else { "http" };
+        if let Some(profile) = parse_proxy_spec(&format!("{scheme}://{host}:{port}")) {
+            return Some(profile);
+        }
+    }
+    None
 }
 
 /// Parses Windows `ProxyServer` strings or standard URLs:
@@ -56,7 +106,12 @@ pub fn parse_proxy_spec(spec: &str) -> Option<ProxyProfile> {
             }
         }
         if let Some(addr) = socks_candidate {
-            return build_profile("sys-socks5", "System Proxy (SOCKS5)", ProxyProtocol::Socks5, addr);
+            return build_profile(
+                "sys-socks5",
+                "System Proxy (SOCKS5)",
+                ProxyProtocol::Socks5,
+                addr,
+            );
         }
         if let Some(addr) = http_candidate {
             return build_profile("sys-http", "System Proxy (HTTP)", ProxyProtocol::Http, addr);
@@ -64,10 +119,21 @@ pub fn parse_proxy_spec(spec: &str) -> Option<ProxyProfile> {
         return None;
     }
 
-    if let Some(rest) = trimmed.strip_prefix("socks5://").or_else(|| trimmed.strip_prefix("socks://")) {
-        return build_profile("sys-socks5", "System Proxy (SOCKS5)", ProxyProtocol::Socks5, rest);
+    if let Some(rest) = trimmed
+        .strip_prefix("socks5://")
+        .or_else(|| trimmed.strip_prefix("socks://"))
+    {
+        return build_profile(
+            "sys-socks5",
+            "System Proxy (SOCKS5)",
+            ProxyProtocol::Socks5,
+            rest,
+        );
     }
-    if let Some(rest) = trimmed.strip_prefix("http://").or_else(|| trimmed.strip_prefix("https://")) {
+    if let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    {
         return build_profile("sys-http", "System Proxy (HTTP)", ProxyProtocol::Http, rest);
     }
 
@@ -75,7 +141,12 @@ pub fn parse_proxy_spec(spec: &str) -> Option<ProxyProfile> {
     build_profile("sys-http", "System Proxy", ProxyProtocol::Http, trimmed)
 }
 
-fn build_profile(id: &str, name: &str, protocol: ProxyProtocol, raw_addr: &str) -> Option<ProxyProfile> {
+fn build_profile(
+    id: &str,
+    name: &str,
+    protocol: ProxyProtocol,
+    raw_addr: &str,
+) -> Option<ProxyProfile> {
     let raw_addr = raw_addr.trim_end_matches('/');
     let (auth_part, host_port) = match raw_addr.rsplit_once('@') {
         Some((auth, hp)) => (Some(auth), hp),
