@@ -27,7 +27,7 @@ Architecture: $arch
 Maintainer: ProxySpot Contributors <P4TR1CKDEV@users.noreply.github.com>
 Section: net
 Priority: optional
-Depends: systemd, network-manager, iw, nftables, iproute2, dnsmasq-base, libgtk-3-0, libayatana-appindicator3-1, libxdo3, libgl1, libxkbcommon0, libc6 (>= 2.36), adduser
+Depends: systemd, network-manager, iw, nftables, iproute2, dnsmasq-base, libgtk-3-0, libayatana-appindicator3-1, libxdo3, libgl1, libegl1, libxkbcommon0, libxkbcommon-x11-0, libc6 (>= 2.36), adduser
 Description: ProxySpot Wi-Fi proxy sharing desktop and service
 EOF
 cat >"$pkg/DEBIAN/postinst" <<'EOF'
@@ -57,7 +57,7 @@ Version: $version
 Release: 1
 Summary: ProxySpot Wi-Fi proxy sharing desktop and service
 License: MIT
-Requires: NetworkManager-wifi, iw, nftables, iproute, dnsmasq, systemd, gtk3, libxdo, libappindicator-gtk3, libglvnd-glx, libxkbcommon
+Requires: NetworkManager-wifi, iw, nftables, iproute, dnsmasq, systemd, gtk3, libxdo, libappindicator-gtk3, libglvnd-glx, libglvnd-egl, libxkbcommon, libxkbcommon-x11
 Requires(pre): shadow-utils
 %description
 Share a proxy over Wi-Fi with ProxySpot.
