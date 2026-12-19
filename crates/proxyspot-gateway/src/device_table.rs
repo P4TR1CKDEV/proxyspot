@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Default)]
 struct Inner {
+    rx: u64,
+    tx: u64,
     by_ip: HashMap<Ipv4Addr, DeviceEntry>,
     mac_to_ip: HashMap<[u8; 6], Ipv4Addr>,
 }
@@ -143,6 +145,9 @@ impl DeviceTable {
 
     pub fn record_traffic(&self, ip: Ipv4Addr, rx_delta: u64, tx_delta: u64) {
         let mut inner = self.inner.write();
+        // Windows ICS may already have translated the source to the tunnel address.
+        inner.rx = inner.rx.saturating_add(rx_delta);
+        inner.tx = inner.tx.saturating_add(tx_delta);
         if let Some(entry) = inner.by_ip.get_mut(&ip) {
             entry.info.rx_bytes = entry.info.rx_bytes.saturating_add(rx_delta);
             entry.info.tx_bytes = entry.info.tx_bytes.saturating_add(tx_delta);
@@ -160,15 +165,13 @@ impl DeviceTable {
         }
     }
 
+    pub fn clear(&self) {
+        *self.inner.write() = Inner::default();
+    }
+
     pub fn totals(&self) -> (u64, u64) {
         let inner = self.inner.read();
-        let mut rx = 0u64;
-        let mut tx = 0u64;
-        for e in inner.by_ip.values() {
-            rx = rx.saturating_add(e.info.rx_bytes);
-            tx = tx.saturating_add(e.info.tx_bytes);
-        }
-        (rx, tx)
+        (inner.rx, inner.tx)
     }
 
     pub fn snapshot(&self) -> Vec<DeviceInfo> {

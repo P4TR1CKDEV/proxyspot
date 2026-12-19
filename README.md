@@ -11,11 +11,18 @@ Grab either the **1-Click Installer** or the **Single-File Standalone `.exe`** f
 
 ## Highlights
 
-- **Real Visible Wi-Fi Broadcasting:** Uses Windows' native `NetworkOperatorTetheringManager` (with automatic `WiFiDirectAdvertisementPublisher` fallback) so every nearby phone and laptop discovers your SSID immediately.
-- **Zero-Config Transparent Proxy:** Embeds `wintun.dll` + `smoltcp` userspace TCP/IP stack + SOCKS5/HTTP CONNECT dialer + FakeIP DNS (`198.18.0.0/15`) to prevent DNS leaks.
-- **Per-Device Routing:** Switch each connected device between **Proxy**, **Direct**, or **Block** in real time.
-- **Proxy Kill Switch & QUIC Blocker:** Freezes client forwarding if your proxy drops, and blocks UDP/443 so apps fall back cleanly to TCP.
-- **Auto-Launch at Startup & Built-in Updater:** Silently starts in the system tray at Windows logon (no UAC prompt) and updates itself in-app from GitHub Releases.
+- **Windows Mobile Hotspot** shares the Wintun connection in proxy mode. If Windows cannot share that profile, startup reports an error. Only normal mode uses the Wi-Fi Direct fallback.
+- **IPv4 proxying** uses FakeIP DNS, HTTP CONNECT or SOCKS5 for TCP, and SOCKS5 UDP ASSOCIATE for UDP. The relay must use the proxy's IPv4 address or advertise `0.0.0.0`. Enable **Block QUIC** to drop UDP/443.
+- **Traffic counters** include traffic translated by Windows Internet Connection Sharing (ICS). When ICS hides the original client IP, ProxySpot cannot attribute those bytes or apply individual device policies.
+- **Updates** use the selected proxy for both release checks and downloads. Selecting a profile manually turns off Windows proxy preference.
+
+## Verify proxy sharing on a phone
+
+1. Select a working upstream in **Proxy & Routing**, then start **Transparent Proxy**. Switching modes or changing the active proxy restarts sharing. Reconnect the phone if needed.
+2. Temporarily turn off mobile data and VPNs on the phone. Leave its Wi-Fi proxy setting off. Open a fresh HTTPS site and confirm that the upstream proxy logs a matching connection. If the proxy has a distinct public IP, compare the phone's public IP with the proxy's exit IP.
+3. With **Proxy Kill Switch** enabled, pause the upstream if you control it. Wait for the status change and open a new, uncached site. It should fail until the proxy returns. Restore the upstream and phone settings after testing.
+
+Proxy mode installs system-wide IPv4 split routes, which can also affect the PC's own connections. Dashboard totals alone cannot prove that a particular phone used the proxy. IPv6 is outside the tunnel's scope.
 
 ## Building from Source
 

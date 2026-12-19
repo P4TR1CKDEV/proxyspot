@@ -154,9 +154,10 @@ impl ProxySpotApp {
         }
         self.update_busy = true;
         self.update_status = "Checking GitHub Releases...".into();
+        let cfg = self.status.config.clone();
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
-            let res = check_for_update(APP_VERSION).map_err(|e| e.to_string());
+            let res = check_for_update(APP_VERSION, &cfg).map_err(|e| e.to_string());
             let _ = tx.send(UpdateMsg::Checked(res));
         });
     }
@@ -167,9 +168,10 @@ impl ProxySpotApp {
         }
         self.update_busy = true;
         self.update_status = "Downloading update & preparing restart...".into();
+        let cfg = self.status.config.clone();
         let tx = self.update_tx.clone();
         std::thread::spawn(move || {
-            let res = download_and_apply_update(&url).map_err(|e| e.to_string());
+            let res = download_and_apply_update(&url, &cfg).map_err(|e| e.to_string());
             let _ = tx.send(UpdateMsg::Applied(res));
         });
     }
@@ -231,6 +233,7 @@ impl ProxySpotApp {
             DaemonResponse::DetectedProxy(Some(prof)) => {
                 let id = prof.id.clone();
                 self.draft_config.profiles.retain(|p| p.id != id);
+                self.draft_config.routing.auto_hook_system_proxy = true;
                 self.draft_config.profiles.insert(0, prof.clone());
                 self.draft_config.active_profile_id = Some(id);
                 self.save_config(true);
@@ -825,6 +828,15 @@ impl ProxySpotApp {
             });
             ui.add_space(8.0);
 
+            if ui
+                .checkbox(
+                    &mut self.draft_config.routing.auto_hook_system_proxy,
+                    "Prefer Windows proxy when available",
+                )
+                .changed()
+            {
+                self.save_config(false);
+            }
             let mut remove_id: Option<String> = None;
             let mut selection_changed = false;
             for prof in &self.draft_config.profiles {
@@ -843,7 +855,9 @@ impl ProxySpotApp {
                     .inner_margin(Margin::symmetric(12.0, 8.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui.radio(selected, "").clicked() {
+                            let manual = !self.draft_config.routing.auto_hook_system_proxy;
+                            if ui.radio(selected && manual, "").clicked() {
+                                self.draft_config.routing.auto_hook_system_proxy = false;
                                 self.draft_config.active_profile_id = Some(prof.id.clone());
                                 selection_changed = true;
                             }
@@ -955,6 +969,7 @@ impl ProxySpotApp {
                             .then(|| self.new_user.trim().into()),
                         password: (!self.new_pass.is_empty()).then(|| self.new_pass.clone()),
                     };
+                    self.draft_config.routing.auto_hook_system_proxy = false;
                     self.draft_config.profiles.push(prof);
                     self.draft_config.active_profile_id = Some(id);
                     self.new_name.clear();

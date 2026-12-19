@@ -42,12 +42,49 @@ fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
+#[cfg(target_os = "windows")]
+fn sharing_profile(
+    index: Option<u32>,
+) -> Result<windows::Networking::Connectivity::ConnectionProfile> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        ConvertInterfaceIndexToLuid, ConvertInterfaceLuidToGuid,
+    };
+    let Some(index) = index else {
+        return NetworkInformation::GetInternetConnectionProfile()
+            .context("No Windows internet profile");
+    };
+    let mut luid = Default::default();
+    let mut guid = windows::core::GUID::default();
+    // Both API calls write to initialized, stack-owned output buffers.
+    unsafe {
+        ConvertInterfaceIndexToLuid(index, &mut luid).ok()?;
+        ConvertInterfaceLuidToGuid(&luid, &mut guid).ok()?;
+    }
+    // Windows may take a few seconds to publish a newly created tunnel.
+    for _ in 0..20 {
+        for profile in NetworkInformation::GetConnectionProfiles()? {
+            if profile
+                .NetworkAdapter()
+                .and_then(|a| a.NetworkAdapterId())
+                .ok()
+                == Some(guid)
+            {
+                return Ok(profile);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Err(anyhow!(
+        "Windows did not expose a profile for tunnel interface {index}. Proxy sharing stopped."
+    ))
+}
+
 /// Queries live connected clients directly from Windows `NetworkOperatorTetheringManager::GetTetheringClients()`.
-pub fn poll_tethering_clients() -> Vec<TetheringClientInfo> {
+pub fn poll_tethering_clients(index: Option<u32>) -> Vec<TetheringClientInfo> {
     #[cfg(target_os = "windows")]
     {
         let mut results = Vec::new();
-        let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() else {
+        let Ok(profile) = sharing_profile(index) else {
             return results;
         };
         let Ok(manager) = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
@@ -62,7 +99,10 @@ pub fn poll_tethering_clients() -> Vec<TetheringClientInfo> {
             let Ok(client) = clients.GetAt(i) else {
                 continue;
             };
-            let mac_str = client.MacAddress().map(|h| h.to_string()).unwrap_or_default();
+            let mac_str = client
+                .MacAddress()
+                .map(|h| h.to_string())
+                .unwrap_or_default();
             let Some(mac) = parse_mac_str(&mac_str) else {
                 continue;
             };
@@ -123,7 +163,7 @@ pub struct StartedApInfo {
 /// 2. Fallback: WinRT `WiFiDirectAdvertisementPublisher` (Autonomous Group Owner + Legacy AP)
 ///    with verified `Started` state and active `ConnectionRequested` handler.
 pub struct SoftApController {
-    tethering_active: bool,
+    manager: Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>,
     #[cfg(target_os = "windows")]
     publisher: Option<WiFiDirectAdvertisementPublisher>,
     #[cfg(target_os = "windows")]
@@ -143,7 +183,7 @@ impl Default for SoftApController {
 impl SoftApController {
     pub fn new() -> Self {
         Self {
-            tethering_active: false,
+            manager: None,
             #[cfg(target_os = "windows")]
             publisher: None,
             #[cfg(target_os = "windows")]
@@ -156,7 +196,7 @@ impl SoftApController {
     pub fn is_running(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            if self.tethering_active {
+            if self.manager.is_some() {
                 return true;
             }
             if let Some(ref pub_handle) = self.publisher {
@@ -180,7 +220,7 @@ impl SoftApController {
         self.active_ssid.as_deref()
     }
 
-    pub fn start(&mut self, cfg: &HotspotConfig) -> Result<StartedApInfo> {
+    pub fn start(&mut self, cfg: &HotspotConfig, index: Option<u32>) -> Result<StartedApInfo> {
         if cfg.ssid.trim().is_empty() {
             return Err(anyhow!("SSID cannot be empty"));
         }
@@ -193,9 +233,12 @@ impl SoftApController {
         #[cfg(target_os = "windows")]
         {
             // Try Primary: Windows NetworkOperatorTetheringManager (guaranteed visible SSID beacon).
-            let tethering_err = match self.start_via_tethering_manager(cfg) {
+            let tethering_err = match self.start_via_tethering_manager(cfg, index) {
                 Ok(info) => return Ok(info),
                 Err(e) => {
+                    if index.is_some() {
+                        return Err(e);
+                    }
                     let msg = e.to_string();
                     // Never fall back to Wi-Fi Direct if TetheringManager is busy/transitioning,
                     // because Wi-Fi Direct conflicts with active Windows Mobile Hotspot tethering.
@@ -230,161 +273,198 @@ impl SoftApController {
     }
 
     #[cfg(target_os = "windows")]
-    fn start_via_tethering_manager(&mut self, cfg: &HotspotConfig) -> Result<StartedApInfo> {
+    fn start_windows_sharing(
+        ssid: String,
+        passphrase: String,
+        index: Option<u32>,
+    ) -> Result<(String, NetworkOperatorTetheringManager)> {
+        // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
+        let _ = std::process::Command::new("sc")
+            .args(["start", "icssvc"])
+            .output();
+
+        let profile = sharing_profile(index)?;
+
+        let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
+            .context("Failed to create NetworkOperatorTetheringManager")?;
+
+        // Helper: wait up to 6s if Windows Mobile Hotspot is currently InTransition.
+        let wait_until_settled = |mgr: &NetworkOperatorTetheringManager| {
+            for _ in 0..20 {
+                match mgr.TetheringOperationalState() {
+                    Ok(TetheringOperationalState::InTransition) => {
+                        std::thread::sleep(std::time::Duration::from_millis(300));
+                    }
+                    _ => break,
+                }
+            }
+        };
+
+        wait_until_settled(&manager);
+
+        let ap_cfg = manager
+            .GetCurrentAccessPointConfiguration()
+            .context("Failed to read current AP configuration")?;
+        let cur_ssid = ap_cfg.Ssid().map(|h| h.to_string()).unwrap_or_default();
+        let cur_pass = ap_cfg
+            .Passphrase()
+            .map(|h| h.to_string())
+            .unwrap_or_default();
+        let config_matches = cur_ssid == ssid && cur_pass == passphrase;
+
+        // Matching credentials alone cannot identify which uplink Windows is sharing.
+        anyhow::ensure!(
+            manager.TetheringOperationalState()? != TetheringOperationalState::InTransition,
+            "Windows hotspot is InTransition"
+        );
+        if let Ok(TetheringOperationalState::On) = manager.TetheringOperationalState() {
+            if config_matches && index.is_none() {
+                info!(
+                    "Windows Mobile Hotspot is already broadcasting '{}' — attaching directly.",
+                    ssid
+                );
+                let iface = find_wifi_direct_interface_name()
+                    .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+                return Ok((iface, manager));
+            }
+            // Otherwise stop cleanly and wait until Off before reconfiguring.
+            manager.StopTetheringAsync()?.get()?;
+            wait_until_settled(&manager);
+            anyhow::ensure!(
+                manager.TetheringOperationalState()? == TetheringOperationalState::Off,
+                "Could not stop previous Windows sharing session"
+            );
+        }
+
+        // Only call ConfigureAccessPointAsync if SSID or passphrase actually changed.
+        if !config_matches {
+            ap_cfg
+                .SetSsid(&HSTRING::from(&ssid))
+                .context("Failed to set AP SSID")?;
+            ap_cfg
+                .SetPassphrase(&HSTRING::from(&passphrase))
+                .context("Failed to set AP Passphrase")?;
+            manager
+                .ConfigureAccessPointAsync(&ap_cfg)
+                .context("ConfigureAccessPointAsync failed")?
+                .get()
+                .context("Applying SSID/Passphrase failed")?;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+
+        info!(
+            "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
+            ssid
+        );
+
+        // Retry cleanly up to 3 times if Windows reports OperationInProgress or WiFiDeviceOff.
+        let mut last_status = TetheringOperationStatus::Unknown;
+        for attempt in 1..=3 {
+            wait_until_settled(&manager);
+            if let Ok(TetheringOperationalState::On) = manager.TetheringOperationalState() {
+                anyhow::ensure!(
+                    attempt > 1 || index.is_none(),
+                    "Windows started a different sharing session"
+                );
+                last_status = TetheringOperationStatus::Success;
+                break;
+            }
+
+            let result = manager
+                .StartTetheringAsync()
+                .context("StartTetheringAsync call failed")?
+                .get()
+                .context("StartTetheringAsync wait failed")?;
+
+            last_status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
+            if last_status == TetheringOperationStatus::Success {
+                break;
+            }
+
+            if last_status == TetheringOperationStatus::WiFiDeviceOff {
+                warn!(
+                    "Attempt {}: StartTetheringAsync returned WiFiDeviceOff — healing disabled Wi-Fi Direct PnP adapters...",
+                    attempt
+                );
+                let _ = heal_disabled_wifi_direct_pnp_devices();
+                std::thread::sleep(std::time::Duration::from_millis(1800));
+            } else if last_status == TetheringOperationStatus::OperationInProgress {
+                warn!(
+                    "Attempt {}: StartTetheringAsync returned OperationInProgress — waiting for Windows to settle...",
+                    attempt
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            } else {
+                break;
+            }
+        }
+
+        if last_status != TetheringOperationStatus::Success {
+            // One final check in case it finished transitioning to On.
+            if !matches!(
+                manager.TetheringOperationalState(),
+                Ok(TetheringOperationalState::On)
+            ) {
+                return Err(anyhow!(
+                    "Windows Mobile Hotspot returned {:?}. Try clicking 'Run Self-Healer' in Settings.",
+                    last_status
+                ));
+            }
+        }
+
+        // Wait briefly for the virtual AP interface to come up
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let iface = find_wifi_direct_interface_name()
+            .unwrap_or_else(|| "Local Area Connection* 1".to_string());
+
+        // Enable IPv4 forwarding on the virtual AP interface so Wintun can route traffic
+        let _ = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "set",
+                "interface",
+                &iface,
+                "forwarding=enabled",
+            ])
+            .output();
+
+        Ok((iface, manager))
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_via_tethering_manager(
+        &mut self,
+        cfg: &HotspotConfig,
+        index: Option<u32>,
+    ) -> Result<StartedApInfo> {
         // WinRT IAsyncOperation::get() MUST NOT be called from a COM STA thread (like the egui/winit UI thread).
         // Execute the WinRT TetheringManager setup on a fresh MTA worker thread!
         let ssid = cfg.ssid.clone();
         let passphrase = cfg.passphrase.clone();
 
-        let iface = std::thread::Builder::new()
+        let (ready, started) = std::sync::mpsc::channel();
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new()
             .name("proxyspot-tethering".into())
-            .spawn(move || -> Result<String> {
-                // Ensure icssvc is running so TetheringManager can control the Wi-Fi radio.
-                let _ = std::process::Command::new("sc")
-                    .args(["start", "icssvc"])
-                    .output();
-
-                let profile = NetworkInformation::GetInternetConnectionProfile()
-                    .context("No active Windows internet connection profile found")?;
-
-                let manager = NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
-                    .context("Failed to create NetworkOperatorTetheringManager")?;
-
-                // Helper: wait up to 6s if Windows Mobile Hotspot is currently InTransition.
-                let wait_until_settled = |mgr: &NetworkOperatorTetheringManager| {
-                    for _ in 0..20 {
-                        match mgr.TetheringOperationalState() {
-                            Ok(TetheringOperationalState::InTransition) => {
-                                std::thread::sleep(std::time::Duration::from_millis(300));
-                            }
-                            _ => break,
+            .spawn(
+                move || match Self::start_windows_sharing(ssid, passphrase, index) {
+                    Err(e) => {
+                        let _ = ready.send(Err(e));
+                    }
+                    Ok((iface, manager)) => {
+                        if ready.send(Ok(iface)).is_ok() {
+                            let _ = stopped.recv();
+                        }
+                        if let Err(e) = manager.StopTetheringAsync().and_then(|op| op.get()) {
+                            warn!("Could not stop Windows hotspot: {e}");
                         }
                     }
-                };
-
-                wait_until_settled(&manager);
-
-                let ap_cfg = manager
-                    .GetCurrentAccessPointConfiguration()
-                    .context("Failed to read current AP configuration")?;
-                let cur_ssid = ap_cfg.Ssid().map(|h| h.to_string()).unwrap_or_default();
-                let cur_pass = ap_cfg.Passphrase().map(|h| h.to_string()).unwrap_or_default();
-                let config_matches = cur_ssid == ssid && cur_pass == passphrase;
-
-                // If hotspot is ALREADY On with the exact same SSID & password, attach cleanly!
-                if let Ok(TetheringOperationalState::On) = manager.TetheringOperationalState() {
-                    if config_matches {
-                        info!(
-                            "Windows Mobile Hotspot is already broadcasting '{}' — attaching directly.",
-                            ssid
-                        );
-                        let iface = find_wifi_direct_interface_name()
-                            .unwrap_or_else(|| "Local Area Connection* 1".to_string());
-                        return Ok(iface);
-                    }
-                    // Otherwise stop cleanly and wait until Off before reconfiguring.
-                    if let Ok(op) = manager.StopTetheringAsync() {
-                        let _ = op.get();
-                    }
-                    wait_until_settled(&manager);
-                }
-
-                // Only call ConfigureAccessPointAsync if SSID or passphrase actually changed.
-                if !config_matches {
-                    ap_cfg
-                        .SetSsid(&HSTRING::from(&ssid))
-                        .context("Failed to set AP SSID")?;
-                    ap_cfg
-                        .SetPassphrase(&HSTRING::from(&passphrase))
-                        .context("Failed to set AP Passphrase")?;
-                    manager
-                        .ConfigureAccessPointAsync(&ap_cfg)
-                        .context("ConfigureAccessPointAsync failed")?
-                        .get()
-                        .context("Applying SSID/Passphrase failed")?;
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-
-                info!(
-                    "Starting Windows NetworkOperatorTetheringManager for SSID '{}'",
-                    ssid
-                );
-
-                // Retry cleanly up to 3 times if Windows reports OperationInProgress or WiFiDeviceOff.
-                let mut last_status = TetheringOperationStatus::Unknown;
-                for attempt in 1..=3 {
-                    wait_until_settled(&manager);
-                    if let Ok(TetheringOperationalState::On) = manager.TetheringOperationalState() {
-                        last_status = TetheringOperationStatus::Success;
-                        break;
-                    }
-
-                    let result = manager
-                        .StartTetheringAsync()
-                        .context("StartTetheringAsync call failed")?
-                        .get()
-                        .context("StartTetheringAsync wait failed")?;
-
-                    last_status = result.Status().unwrap_or(TetheringOperationStatus::Unknown);
-                    if last_status == TetheringOperationStatus::Success {
-                        break;
-                    }
-
-                    if last_status == TetheringOperationStatus::WiFiDeviceOff {
-                        warn!(
-                            "Attempt {}: StartTetheringAsync returned WiFiDeviceOff — healing disabled Wi-Fi Direct PnP adapters...",
-                            attempt
-                        );
-                        let _ = heal_disabled_wifi_direct_pnp_devices();
-                        std::thread::sleep(std::time::Duration::from_millis(1800));
-                    } else if last_status == TetheringOperationStatus::OperationInProgress {
-                        warn!(
-                            "Attempt {}: StartTetheringAsync returned OperationInProgress — waiting for Windows to settle...",
-                            attempt
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(1200));
-                    } else {
-                        break;
-                    }
-                }
-
-                if last_status != TetheringOperationStatus::Success {
-                    // One final check in case it finished transitioning to On.
-                    if !matches!(
-                        manager.TetheringOperationalState(),
-                        Ok(TetheringOperationalState::On)
-                    ) {
-                        return Err(anyhow!(
-                            "Windows Mobile Hotspot returned {:?}. Try clicking 'Run Self-Healer' in Settings.",
-                            last_status
-                        ));
-                    }
-                }
-
-                // Wait briefly for the virtual AP interface to come up
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                let iface = find_wifi_direct_interface_name()
-                    .unwrap_or_else(|| "Local Area Connection* 1".to_string());
-
-                // Enable IPv4 forwarding on the virtual AP interface so Wintun can route traffic
-                let _ = std::process::Command::new("netsh")
-                    .args([
-                        "interface",
-                        "ipv4",
-                        "set",
-                        "interface",
-                        &iface,
-                        "forwarding=enabled",
-                    ])
-                    .output();
-
-                Ok(iface)
-            })
-            .context("Failed to spawn tethering worker thread")?
-            .join()
-            .map_err(|_| anyhow!("Tethering worker thread panicked"))??;
-
-        self.tethering_active = true;
+                },
+            )
+            .context("Failed to spawn tethering worker thread")?;
+        let iface = started.recv().context("Tethering worker exited")??;
+        self.manager = Some((stop, worker));
         self.interface_name = Some(iface.clone());
         self.active_ssid = Some(cfg.ssid.clone());
 
@@ -435,8 +515,7 @@ impl SoftApController {
             .SetSsid(&HSTRING::from(&cfg.ssid))
             .context("Failed to set SoftAP SSID")?;
 
-        let cred =
-            PasswordCredential::new().context("Failed to create PasswordCredential")?;
+        let cred = PasswordCredential::new().context("Failed to create PasswordCredential")?;
         cred.SetPassword(&HSTRING::from(&cfg.passphrase))
             .context("Failed to set passphrase on PasswordCredential")?;
         legacy
@@ -507,21 +586,9 @@ impl SoftApController {
     pub fn stop(&mut self) {
         #[cfg(target_os = "windows")]
         {
-            if self.tethering_active {
-                self.tethering_active = false;
-                // Run StopTetheringAsync().get() on an MTA worker thread (never STA UI thread).
-                let _ = std::thread::spawn(|| {
-                    if let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() {
-                        if let Ok(mgr) =
-                            NetworkOperatorTetheringManager::CreateFromConnectionProfile(&profile)
-                        {
-                            if let Ok(op) = mgr.StopTetheringAsync() {
-                                let _ = op.get();
-                            }
-                        }
-                    }
-                })
-                .join();
+            if let Some((stop, worker)) = self.manager.take() {
+                let _ = stop.send(());
+                let _ = worker.join();
                 info!("Stopped Windows NetworkOperatorTetheringManager SoftAP");
             }
             if let Some(publisher) = self.publisher.take() {

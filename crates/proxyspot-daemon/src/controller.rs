@@ -24,6 +24,8 @@ pub struct HotspotController {
     last_error: Arc<RwLock<Option<String>>>,
     ap_interface_name: Arc<RwLock<Option<String>>>,
     ap_controller: Arc<Mutex<SoftApController>>,
+    lifecycle: tokio::sync::Mutex<()>,
+    engine: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
 
@@ -37,7 +39,7 @@ impl HotspotController {
     pub fn new() -> Self {
         let config = AppConfig::load_or_default();
         let routing_cfg = config.routing.clone();
-        let initial_proxy = resolve_active_proxy(&config);
+        let initial_proxy = config.resolved_proxy();
         let devices = DeviceTable::new();
 
         // Spawn 1-second bandwidth rate ticker
@@ -61,33 +63,50 @@ impl HotspotController {
             last_error: Arc::new(RwLock::new(None)),
             ap_interface_name: Arc::new(RwLock::new(None)),
             ap_controller: Arc::new(Mutex::new(SoftApController::new())),
+            lifecycle: Default::default(),
+            engine: Default::default(),
             shutdown_tx: Arc::new(Mutex::new(None)),
         }
     }
 
     pub async fn handle_command(&self, cmd: DaemonCommand) -> DaemonResponse {
+        let _guard = match &cmd {
+            DaemonCommand::StartHotspot
+            | DaemonCommand::StopHotspot
+            | DaemonCommand::UpdateConfig(_) => Some(self.lifecycle.lock().await),
+            _ => None,
+        };
         match cmd {
             DaemonCommand::GetStatus => DaemonResponse::Status(self.status_snapshot()),
             DaemonCommand::UpdateConfig(new_cfg) => {
                 if let Err(e) = new_cfg.save() {
                     warn!("Failed to persist config: {}", e);
                 }
-                let resolved = resolve_active_proxy(&new_cfg);
+                let resolved = new_cfg.resolved_proxy();
+                let old = self.config.read().clone();
+                let restart = *self.state.read() == HotspotState::Running
+                    && (old.routing.share_mode != new_cfg.routing.share_mode
+                        || (new_cfg.routing.share_mode == ShareMode::Proxy
+                            && (old.active_profile() != new_cfg.active_profile()
+                                || old.routing.auto_hook_system_proxy
+                                    != new_cfg.routing.auto_hook_system_proxy
+                                || old.routing.tun_ip != new_cfg.routing.tun_ip
+                                || old.routing.tun_adapter_name
+                                    != new_cfg.routing.tun_adapter_name
+                                || *self.active_proxy.read() != resolved)));
                 *self.routing_cfg.write() = new_cfg.routing.clone();
-                *self.active_proxy.write() = resolved;
+                if restart || *self.state.read() != HotspotState::Running {
+                    *self.active_proxy.write() = resolved;
+                }
                 *self.config.write() = new_cfg;
+                if restart {
+                    return self.start_response().await;
+                }
                 DaemonResponse::Status(self.status_snapshot())
             }
-            DaemonCommand::StartHotspot => match self.start_hotspot().await {
-                Ok(()) => DaemonResponse::Status(self.status_snapshot()),
-                Err(e) => {
-                    *self.state.write() = HotspotState::Error;
-                    *self.last_error.write() = Some(e.clone());
-                    DaemonResponse::Error(e)
-                }
-            },
+            DaemonCommand::StartHotspot => self.start_response().await,
             DaemonCommand::StopHotspot => {
-                self.stop_hotspot();
+                self.stop_hotspot().await;
                 DaemonResponse::Status(self.status_snapshot())
             }
             DaemonCommand::SetDevicePolicy { ip, policy } => {
@@ -110,21 +129,67 @@ impl HotspotController {
         self.devices.set_policy(ip, policy);
     }
 
-    pub async fn start_hotspot(&self) -> Result<(), String> {
-        self.stop_hotspot();
+    async fn start_response(&self) -> DaemonResponse {
+        match self.start_hotspot().await {
+            Ok(()) => DaemonResponse::Status(self.status_snapshot()),
+            Err(e) => {
+                self.stop_hotspot().await;
+                *self.state.write() = HotspotState::Error;
+                *self.last_error.write() = Some(e.clone());
+                DaemonResponse::Error(e)
+            }
+        }
+    }
+
+    async fn start_hotspot(&self) -> Result<(), String> {
+        self.stop_hotspot().await;
 
         *self.state.write() = HotspotState::Starting;
         *self.last_error.write() = None;
 
         let cfg = self.config.read().clone();
-        let resolved_proxy = resolve_active_proxy(&cfg);
+        let resolved_proxy = cfg.resolved_proxy();
         *self.active_proxy.write() = resolved_proxy.clone();
         *self.routing_cfg.write() = cfg.routing.clone();
 
-        // Layer 1: Start SoftAP (TetheringManager primary -> Wi-Fi Direct fallback)
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        *self.shutdown_tx.lock() = Some(shutdown_tx.clone());
+        let tunnel = if cfg.routing.share_mode == ShareMode::Proxy {
+            let engine = TransparentProxyEngine::new(
+                Arc::clone(&self.routing_cfg),
+                Arc::new(RwLock::new(resolved_proxy)),
+                self.devices.clone(),
+                self.fake_ip_pool.clone(),
+                Arc::clone(&self.proxy_reachable),
+            );
+            let bridge = engine
+                .prepare(shutdown_rx.clone())
+                .await
+                .map_err(|e| format!("Proxy startup: {e:#}"))?;
+            let index = bridge.index;
+            let engine_rx = shutdown_rx.clone();
+            let errors = self.last_error.clone();
+            let state = self.state.clone();
+            let ap = self.ap_controller.clone();
+            *self.engine.lock() = Some(tokio::spawn(async move {
+                if let Err(e) = engine.run(bridge, engine_rx).await {
+                    let _ = shutdown_tx.send(true);
+                    ap.lock().stop();
+                    *errors.write() = Some(format!("Proxy engine: {e:#}"));
+                    *state.write() = HotspotState::Error;
+                }
+            }));
+            Some(index)
+        } else {
+            None
+        };
         let ap_info = {
             let mut ap = self.ap_controller.lock();
-            ap.start(&cfg.hotspot).map_err(|e| format!("SoftAP failed: {}", e))?
+            if *shutdown_rx.borrow() {
+                return Err("Tunnel stopped before sharing began".into());
+            }
+            ap.start(&cfg.hotspot, tunnel)
+                .map_err(|e| format!("SoftAP failed: {e:#}"))?
         };
         *self.ap_interface_name.write() = Some(ap_info.interface_name.clone());
         info!(
@@ -132,22 +197,23 @@ impl HotspotController {
             ap_info.interface_name, ap_info.gateway_ip, ap_info.managed_by_tethering
         );
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        *self.shutdown_tx.lock() = Some(shutdown_tx);
-
         // Layer 2: Embedded DHCP+DNS (Wi-Fi Direct mode) OR live Windows Tethering client poller
         if ap_info.managed_by_tethering {
             let devices_poller = self.devices.clone();
             let mut poll_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 loop {
-                    let clients = tokio::task::spawn_blocking(poll_tethering_clients)
-                        .await
-                        .unwrap_or_default();
+                    let clients =
+                        tokio::task::spawn_blocking(move || poll_tethering_clients(tunnel))
+                            .await
+                            .unwrap_or_default();
                     let tuples: Vec<([u8; 6], Ipv4Addr, String)> = clients
                         .into_iter()
                         .map(|c| (c.mac, c.ip, c.hostname))
                         .collect();
+                    if *poll_rx.borrow() {
+                        break;
+                    }
                     devices_poller.sync_active_clients(&tuples);
 
                     tokio::select! {
@@ -185,36 +251,25 @@ impl HotspotController {
             });
         }
 
-        // Layer 3: Wintun + smoltcp Transparent Proxy Engine (only in Proxy ShareMode)
-        if cfg.routing.share_mode == ShareMode::Proxy {
-            let engine = TransparentProxyEngine::new(
-                Arc::clone(&self.routing_cfg),
-                Arc::clone(&self.active_proxy),
-                self.devices.clone(),
-                self.fake_ip_pool.clone(),
-                Arc::clone(&self.proxy_reachable),
-            );
-            let engine_rx = shutdown_rx.clone();
-            let err_ref3 = Arc::clone(&self.last_error);
-            tokio::spawn(async move {
-                if let Err(e) = engine.run(engine_rx).await {
-                    error!("TransparentProxyEngine error: {}", e);
-                    *err_ref3.write() = Some(format!("Proxy engine: {}", e));
-                }
-            });
-        } else {
-            info!("Direct Wi-Fi Sharing mode active — sharing internet directly without proxy.");
+        let mut state = self.state.write();
+        if *shutdown_rx.borrow() {
+            return Err("Tunnel stopped during startup".into());
         }
-
-        *self.state.write() = HotspotState::Running;
+        *state = HotspotState::Running;
         Ok(())
     }
 
-    pub fn stop_hotspot(&self) {
+    pub async fn stop_hotspot(&self) {
+        self.ap_controller.lock().stop();
         if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(true);
         }
-        self.ap_controller.lock().stop();
+        let engine = self.engine.lock().take();
+        if let Some(task) = engine {
+            let _ = task.await;
+        }
+        self.proxy_reachable.store(false, Ordering::Relaxed);
+        self.devices.clear();
         *self.ap_interface_name.write() = None;
         *self.state.write() = HotspotState::Stopped;
         info!("Hotspot stopped cleanly");
@@ -256,11 +311,23 @@ impl HotspotController {
     }
 }
 
-fn resolve_active_proxy(cfg: &AppConfig) -> Option<ProxyProfile> {
-    if cfg.routing.auto_hook_system_proxy {
-        if let Some(sys) = detect_windows_system_proxy() {
-            return Some(sys);
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn missing_proxy_never_starts_normal_sharing() {
+        let ctrl = HotspotController::new();
+        let mut cfg = AppConfig::default();
+        cfg.routing.auto_hook_system_proxy = false;
+        cfg.active_profile_id = None;
+        *ctrl.config.write() = cfg;
+        let result = ctrl.handle_command(DaemonCommand::StartHotspot).await;
+        assert!(matches!(result, DaemonResponse::Error(_)));
+        let status = ctrl.status_snapshot();
+        assert_eq!(status.state, HotspotState::Error);
+        assert!(status.ap_interface_name.is_none());
+        assert!(!status.proxy_reachable);
+        assert!(ctrl.shutdown_tx.lock().is_none());
     }
-    cfg.active_profile().cloned()
 }

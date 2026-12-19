@@ -1,3 +1,4 @@
+use crate::{AppConfig, ProxyProtocol};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use std::io::Read;
@@ -67,10 +68,51 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     parse(latest) > parse(current)
 }
 
+fn update_agent(cfg: &AppConfig) -> Result<ureq::Agent> {
+    let mut builder = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(10))
+        .timeout_read(std::time::Duration::from_secs(60));
+    // The stock loopback profiles are examples until a user selects one.
+    let profile = if cfg.routing.auto_hook_system_proxy {
+        crate::detect_windows_system_proxy().or_else(|| {
+            cfg.active_profile()
+                .filter(|p| !AppConfig::default().profiles.contains(p))
+                .cloned()
+        })
+    } else {
+        cfg.active_profile().cloned()
+    };
+    if let Some(p) = profile {
+        let scheme = match p.protocol {
+            ProxyProtocol::Http => "http",
+            ProxyProtocol::Socks5 => "socks5",
+        };
+        anyhow::ensure!(
+            !p.host.is_empty() && !p.host.contains(['@', '/', ':', ' ']) && p.port != 0,
+            "Invalid update proxy host or port"
+        );
+        let auth = match p.username.as_deref() {
+            Some(u) if !u.is_empty() => {
+                anyhow::ensure!(!u.contains(':'), "Unsupported proxy username");
+                format!("{}:{}@", u, p.password.as_deref().unwrap_or(""))
+            }
+            _ => String::new(),
+        };
+        let proxy = ureq::Proxy::new(format!("{scheme}://{auth}{}", p.addr()))
+            .map_err(|_| anyhow!("Invalid update proxy settings"))?;
+        builder = builder.proxy(proxy);
+    }
+    Ok(builder.build())
+}
+
 /// Checks GitHub Releases for a newer ProxySpot standalone binary for this architecture.
-pub fn check_for_update(current_version: &str) -> Result<UpdateInfo> {
-    let url = format!("https://api.github.com/repos/{}/releases/latest", GITHUB_REPO);
-    let resp = ureq::get(&url)
+pub fn check_for_update(current_version: &str, cfg: &AppConfig) -> Result<UpdateInfo> {
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/latest",
+        GITHUB_REPO
+    );
+    let resp = update_agent(cfg)?
+        .get(&url)
         .set("User-Agent", "ProxySpot-Updater")
         .set("Accept", "application/vnd.github+json")
         .call()
@@ -109,11 +151,12 @@ pub fn check_for_update(current_version: &str) -> Result<UpdateInfo> {
 
 /// Downloads the new standalone `.exe` and launches a tiny detached PowerShell swapper
 /// that replaces the current executable once it exits and restarts ProxySpot.
-pub fn download_and_apply_update(download_url: &str) -> Result<()> {
+pub fn download_and_apply_update(download_url: &str, cfg: &AppConfig) -> Result<()> {
     let current_exe = std::env::current_exe().context("Cannot resolve current exe path")?;
     let temp_new = std::env::temp_dir().join("ProxySpot-update-new.exe");
 
-    let resp = ureq::get(download_url)
+    let resp = update_agent(cfg)?
+        .get(download_url)
         .set("User-Agent", "ProxySpot-Updater")
         .call()
         .context("Failed to download update binary")?;
@@ -153,6 +196,31 @@ pub fn download_and_apply_update(download_url: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_check_and_download_use_the_selected_http_proxy() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.routing.auto_hook_system_proxy = false;
+        let profile =
+            crate::parse_proxy_spec(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        cfg.active_profile_id = Some(profile.id.clone());
+        cfg.profiles = vec![profile];
+        let mock = std::thread::spawn(move || {
+            for host in ["api.github.com", "github.com"] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&conn).read_line(&mut line).unwrap();
+                assert!(line.starts_with(&format!("CONNECT {host}:443 ")));
+                conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        assert!(check_for_update("0.0.0", &cfg).is_err());
+        assert!(download_and_apply_update("https://github.com/invalid", &cfg).is_err());
+        mock.join().unwrap();
+    }
 
     #[test]
     fn compares_semver_tags_correctly() {

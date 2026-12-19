@@ -19,8 +19,8 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 pub struct WintunBridge {
     pub rx_from_tun: mpsc::Receiver<Vec<u8>>,
     pub tx_to_tun: mpsc::Sender<Vec<u8>>,
-    adapter_name: String,
-    proxy_bypass_ip: Option<Ipv4Addr>,
+    _routes: Routes,
+    pub index: u32,
     _session: Arc<wintun::Session>,
     _adapter: Arc<wintun::Adapter>,
 }
@@ -52,8 +52,9 @@ impl WintunBridge {
             }
             Err(_) => {
                 info!("Creating new Wintun adapter '{}'", cfg.tun_adapter_name);
-                wintun::Adapter::create(&wintun, &cfg.tun_adapter_name, "ProxySpot", None)
-                    .context("Failed to create Wintun adapter (are you running as Administrator?)")?
+                wintun::Adapter::create(&wintun, &cfg.tun_adapter_name, "ProxySpot", None).context(
+                    "Failed to create Wintun adapter (are you running as Administrator?)",
+                )?
             }
         };
 
@@ -64,14 +65,15 @@ impl WintunBridge {
         );
 
         let proxy_bypass_ip = proxy_host_ip.filter(|ip| !ip.is_loopback() && !ip.is_unspecified());
-        configure_tun_ip_and_routes(&cfg.tun_adapter_name, cfg.tun_ip, proxy_bypass_ip)?;
+        let index = adapter.get_adapter_index()?;
+        let routes = Routes::install(index, cfg.tun_ip, proxy_bypass_ip)?;
 
         let (rx_tx, rx_from_tun) = mpsc::channel::<Vec<u8>>(2048);
         let (tx_to_tun, mut tx_rx) = mpsc::channel::<Vec<u8>>(2048);
 
         // RX thread: reads raw IP packets from Wintun and sends them into Tokio.
         let session_rx = Arc::clone(&session);
-        let shutdown_rx = shutdown.clone();
+        let shutdown_rx = shutdown;
         std::thread::Builder::new()
             .name("wintun-rx".into())
             .spawn(move || {
@@ -83,11 +85,7 @@ impl WintunBridge {
                                 break;
                             }
                         }
-                        Err(_) => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
-                        }
+                        Err(_) => break,
                     }
                 }
                 info!("Wintun RX thread exited");
@@ -110,13 +108,17 @@ impl WintunBridge {
                     }
                 }
                 info!("Wintun TX thread exited");
+            })
+            .map_err(|err| {
+                let _ = session.shutdown();
+                err
             })?;
 
         Ok(Self {
             rx_from_tun,
             tx_to_tun,
-            adapter_name: cfg.tun_adapter_name.clone(),
-            proxy_bypass_ip,
+            _routes: routes,
+            index,
             _session: session,
             _adapter: adapter,
         })
@@ -125,7 +127,7 @@ impl WintunBridge {
 
 impl Drop for WintunBridge {
     fn drop(&mut self) {
-        cleanup_tun_routes(&self.adapter_name, self.proxy_bypass_ip);
+        let _ = self._session.shutdown();
     }
 }
 
@@ -205,7 +207,12 @@ fn locate_wintun_dll() -> Option<PathBuf> {
         }
     }
     candidates.push(PathBuf::from("wintun.dll"));
-    candidates.push(PathBuf::from("wintun").join("bin").join(arch).join("wintun.dll"));
+    candidates.push(
+        PathBuf::from("wintun")
+            .join("bin")
+            .join(arch)
+            .join("wintun.dll"),
+    );
     if let Some(found) = candidates.into_iter().find(|p| p.exists()) {
         return Some(found);
     }
@@ -221,161 +228,135 @@ fn locate_wintun_dll() -> Option<PathBuf> {
     None
 }
 
-fn run_hidden(program: &str, args: &[&str]) -> Option<String> {
+fn run_hidden(program: &str, args: &[&str]) -> Result<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let out = cmd.output().ok()?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
-    if !out.status.success() {
-        warn!(
-            "{} {:?} returned {}: {}",
-            program,
-            args,
-            out.status,
-            stdout.trim()
-        );
-    }
-    Some(stdout)
+    let out = cmd
+        .output()
+        .with_context(|| format!("Cannot run {program}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    anyhow::ensure!(
+        out.status.success(),
+        "{} {:?}: {} {}",
+        program,
+        args,
+        stdout.trim(),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(stdout.trim().to_owned())
 }
 
-/// Finds the physical internet interface's `(ifIndex, NextHop)` for `0.0.0.0/0`
-/// (excluding ProxySpotTUN) so we can pin a `/32` bypass route for the upstream proxy.
-fn find_primary_default_gateway(tun_name: &str) -> Option<(String, String)> {
-    let ps = format!(
-        "$r = Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceAlias -ne '{}' }} | Sort-Object RouteMetric | Select-Object -First 1; if ($r) {{ Write-Output \"$($r.ifIndex)|$($r.NextHop)\" }}",
-        tun_name.replace('\'', "''")
-    );
-    let out = run_hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps])?;
-    let line = out.trim();
-    let (if_idx, nexthop) = line.split_once('|')?;
-    if if_idx.is_empty() || nexthop.is_empty() {
-        return None;
-    }
-    Some((if_idx.trim().to_string(), nexthop.trim().to_string()))
-}
+// Record only routes successfully created by this session, even on partial startup.
+#[derive(Default)]
+struct Routes(Vec<(String, String, String)>);
 
-fn configure_tun_ip_and_routes(
-    adapter_name: &str,
-    tun_ip: Ipv4Addr,
-    proxy_bypass_ip: Option<Ipv4Addr>,
-) -> Result<()> {
-    let ip_str = tun_ip.to_string();
-
-    // 1. Pin an explicit /32 bypass route for the upstream proxy server on the physical NIC
-    //    so ProxySpot's own outbound proxy connections NEVER loop back into ProxySpotTUN!
-    if let Some(proxy_ip) = proxy_bypass_ip {
-        if let Some((phys_if_idx, phys_gw)) = find_primary_default_gateway(adapter_name) {
-            let host_prefix = format!("{}/32", proxy_ip);
-            let gw = if phys_gw == proxy_ip.to_string() {
-                "0.0.0.0".to_string()
-            } else {
-                phys_gw
-            };
-            info!(
-                "Adding proxy bypass route {} via physical ifIndex={} gw={}",
-                host_prefix, phys_if_idx, gw
-            );
-            let _ = run_hidden(
-                "netsh",
-                &[
-                    "interface",
-                    "ipv4",
-                    "add",
-                    "route",
-                    &host_prefix,
-                    &phys_if_idx,
-                    &gw,
-                    "metric=1",
-                ],
-            );
-        }
-    }
-
-    // 2. Configure ProxySpotTUN static IPv4 + low metric + FakeIP DNS (198.18.0.2)
-    let _ = run_hidden(
-        "netsh",
-        &[
-            "interface",
-            "ip",
-            "set",
-            "address",
-            &format!("name={}", adapter_name),
-            "source=static",
-            &format!("addr={}", ip_str),
-            "mask=255.255.255.0",
-        ],
-    );
-
-    let _ = run_hidden(
-        "netsh",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "interface",
-            adapter_name,
-            "forwarding=enabled",
-            "metric=5",
-        ],
-    );
-
-    // Point ProxySpotTUN's DNS to 198.18.0.2 so Windows ICS DNS proxy forwards
-    // hotspot client DNS queries directly into our in-TUN FakeIP DNS responder!
-    let _ = run_hidden(
-        "netsh",
-        &[
-            "interface",
-            "ipv4",
-            "set",
-            "dnsservers",
-            &format!("name={}", adapter_name),
-            "source=static",
-            "address=198.18.0.2",
-            "validate=no",
-        ],
-    );
-
-    // 3. Add split default routes (0.0.0.0/1 + 128.0.0.0/1) AND FakeIP route (198.18.0.0/15)
-    //    into ProxySpotTUN so ALL hotspot client traffic (and DNS) enters our transparent proxy!
-    for prefix in ["198.18.0.0/15", "0.0.0.0/1", "128.0.0.0/1"] {
-        let _ = run_hidden(
+impl Routes {
+    fn add(&mut self, prefix: String, interface: String, hop: String) -> Result<()> {
+        run_hidden(
             "netsh",
             &[
                 "interface",
                 "ipv4",
                 "add",
                 "route",
-                prefix,
-                adapter_name,
-                &ip_str,
-                "metric=5",
+                &prefix,
+                &interface,
+                &hop,
+                "metric=1",
+                "store=active",
             ],
-        );
+        )?;
+        self.0.push((prefix, interface, hop));
+        Ok(())
     }
 
-    info!(
-        "Configured ProxySpotTUN ({}) with split default routes + FakeIP DNS",
-        ip_str
-    );
-    Ok(())
+    fn install(index: u32, ip: Ipv4Addr, proxy: Option<Ipv4Addr>) -> Result<Self> {
+        let mut routes = Routes::default();
+        if let Some(addr) = proxy {
+            // Preserve the real next hop, including on-link proxies and VPN routes.
+            let script = format!(
+                r#"$ErrorActionPreference='Stop'
+$r = Find-NetRoute -RemoteIPAddress '{addr}' | Where-Object {{ $_.DestinationPrefix }} | Select-Object -First 1
+if (!$r -or $r.InterfaceIndex -eq {index}) {{ throw 'No external route to proxy' }}
+if ([int]($r.DestinationPrefix.Split('/')[1]) -le 1) {{ Write-Output "$($r.InterfaceIndex)|$($r.NextHop)" }}"#
+            );
+            let path = run_hidden(
+                "powershell",
+                &["-NoProfile", "-NonInteractive", "-Command", &script],
+            )?;
+            if !path.is_empty() {
+                let (nic, hop) = path.split_once('|').context("Invalid upstream route")?;
+                routes.add(format!("{addr}/32"), nic.to_owned(), hop.to_owned())?;
+            }
+        }
+        let nic = index.to_string();
+        run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "address",
+                &format!("name={nic}"),
+                "source=static",
+                &format!("address={ip}"),
+                "mask=255.255.255.0",
+                "store=active",
+            ],
+        )?;
+        run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "interface",
+                &nic,
+                "forwarding=enabled",
+                "metric=5",
+                "store=active",
+            ],
+        )?;
+        for prefix in ["198.18.0.0/15", "0.0.0.0/1", "128.0.0.0/1"] {
+            routes.add(prefix.into(), nic.clone(), "0.0.0.0".into())?;
+        }
+        run_hidden(
+            "netsh",
+            &[
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                &format!("name={nic}"),
+                "source=static",
+                "address=198.18.0.2",
+                "validate=no",
+            ],
+        )?;
+        Ok(routes)
+    }
 }
 
-fn cleanup_tun_routes(adapter_name: &str, proxy_bypass_ip: Option<Ipv4Addr>) {
-    info!("Cleaning up ProxySpotTUN routes...");
-    for prefix in ["0.0.0.0/1", "128.0.0.0/1", "198.18.0.0/15"] {
-        let _ = run_hidden(
-            "netsh",
-            &["interface", "ipv4", "delete", "route", prefix, adapter_name],
-        );
-    }
-    if let Some(proxy_ip) = proxy_bypass_ip {
-        let host_prefix = format!("{}/32", proxy_ip);
-        let _ = run_hidden(
-            "route",
-            &["delete", &proxy_ip.to_string(), "mask", "255.255.255.255"],
-        );
-        let _ = host_prefix;
+impl Drop for Routes {
+    fn drop(&mut self) {
+        for (prefix, nic, hop) in self.0.iter().rev() {
+            if let Err(e) = run_hidden(
+                "netsh",
+                &[
+                    "interface",
+                    "ipv4",
+                    "delete",
+                    "route",
+                    prefix,
+                    nic,
+                    hop,
+                    "store=active",
+                ],
+            ) {
+                warn!("Route cleanup: {e}");
+            }
+        }
     }
 }

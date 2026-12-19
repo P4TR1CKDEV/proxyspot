@@ -50,10 +50,14 @@ pub async fn connect_tcp(profile: &ProxyProfile, target: &TargetAddr) -> Result<
         .with_context(|| format!("Failed to connect to proxy {}", proxy_addr))?;
     let _ = stream.set_nodelay(true);
 
-    match profile.protocol {
-        ProxyProtocol::Socks5 => socks5_handshake(&mut stream, profile, target).await?,
-        ProxyProtocol::Http => http_connect_handshake(&mut stream, profile, target).await?,
-    }
+    timeout(Duration::from_secs(15), async {
+        match profile.protocol {
+            ProxyProtocol::Socks5 => socks5_handshake(&mut stream, profile, target).await,
+            ProxyProtocol::Http => http_connect_handshake(&mut stream, profile, target).await,
+        }
+    })
+    .await
+    .context("Proxy handshake timed out")??;
 
     Ok(stream)
 }
@@ -63,6 +67,11 @@ async fn socks5_handshake(
     profile: &ProxyProfile,
     target: &TargetAddr,
 ) -> Result<()> {
+    socks_auth(stream, profile).await?;
+    socks_connect(stream, target).await
+}
+
+async fn socks_auth(stream: &mut TcpStream, profile: &ProxyProfile) -> Result<()> {
     let has_auth = profile
         .username
         .as_deref()
@@ -109,6 +118,10 @@ async fn socks5_handshake(
         other => bail!("Unsupported SOCKS5 auth method: {}", other),
     }
 
+    Ok(())
+}
+
+async fn socks_connect(stream: &mut TcpStream, target: &TargetAddr) -> Result<()> {
     // 3. CONNECT request
     let mut req = Vec::with_capacity(32);
     req.extend_from_slice(&[0x05, 0x01, 0x00]); // VER=5, CMD=CONNECT, RSV=0
@@ -164,12 +177,17 @@ async fn http_connect_handshake(
     target: &TargetAddr,
 ) -> Result<()> {
     let dest = target.host_port();
+    anyhow::ensure!(
+        !dest.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "Invalid CONNECT destination"
+    );
     let mut req = format!("CONNECT {0} HTTP/1.1\r\nHost: {0}\r\n", dest);
 
     if let Some(ref user) = profile.username {
         if !user.is_empty() {
             let pass = profile.password.as_deref().unwrap_or("");
-            let token = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
+            let token =
+                base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
             req.push_str(&format!("Proxy-Authorization: Basic {}\r\n", token));
         }
     }
@@ -189,7 +207,7 @@ async fn http_connect_handshake(
     }
     let header_str = String::from_utf8_lossy(&buf);
     let status_line = header_str.lines().next().unwrap_or("");
-    if !status_line.contains(" 200") {
+    if !buf.ends_with(b"\r\n\r\n") || status_line.split_whitespace().nth(1) != Some("200") {
         return Err(anyhow!("HTTP CONNECT rejected: {}", status_line));
     }
     Ok(())
@@ -197,7 +215,7 @@ async fn http_connect_handshake(
 
 /// Establishes a SOCKS5 UDP ASSOCIATE session (RFC 1928 CMD=0x03) for UDP forwarding.
 pub struct Socks5UdpSession {
-    _control: TcpStream,
+    control: TcpStream,
     pub udp: UdpSocket,
     pub relay_addr: SocketAddr,
 }
@@ -208,12 +226,7 @@ impl Socks5UdpSession {
             bail!("UDP Associate requires a SOCKS5 upstream proxy");
         }
         let mut control = TcpStream::connect(profile.addr()).await?;
-        control.write_all(&[0x05, 0x01, 0x00]).await?;
-        let mut resp = [0u8; 2];
-        control.read_exact(&mut resp).await?;
-        if resp != [0x05, 0x00] {
-            bail!("SOCKS5 UDP Associate auth handshake failed");
-        }
+        socks_auth(&mut control, profile).await?;
 
         // CMD = 0x03 (UDP ASSOCIATE), ATYP = IPv4, 0.0.0.0:0
         control
@@ -222,28 +235,78 @@ impl Socks5UdpSession {
 
         let mut head = [0u8; 4];
         control.read_exact(&mut head).await?;
-        if head[1] != 0x00 || head[3] != 0x01 {
+        if head != [5, 0, 0, 1] {
             bail!("SOCKS5 UDP ASSOCIATE failed (rep={})", head[1]);
         }
         let mut addr_buf = [0u8; 6];
         control.read_exact(&mut addr_buf).await?;
         let mut ip = Ipv4Addr::new(addr_buf[0], addr_buf[1], addr_buf[2], addr_buf[3]);
         let port = u16::from_be_bytes([addr_buf[4], addr_buf[5]]);
+        let std::net::IpAddr::V4(peer) = control.peer_addr()?.ip() else {
+            bail!("IPv4 proxy required");
+        };
         if ip.is_unspecified() {
-            if let Ok(parsed) = profile.host.parse::<Ipv4Addr>() {
-                ip = parsed;
-            } else {
-                ip = Ipv4Addr::LOCALHOST;
-            }
+            ip = peer;
         }
+        // Only the upstream IP has a route outside the tunnel.
+        anyhow::ensure!(
+            ip == peer && port != 0,
+            "Unsupported external UDP relay {ip}:{port}"
+        );
         let relay_addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
 
+        udp.connect(relay_addr).await?;
         Ok(Self {
-            _control: control,
+            control,
             udp,
             relay_addr,
         })
+    }
+
+    pub(crate) async fn receive(&mut self, buf: &mut [u8]) -> Result<usize> {
+        let mut byte = [0];
+        tokio::select! {
+            _ = self.control.read(&mut byte) => bail!("UDP association closed"),
+            n = self.udp.recv(buf) => Ok(n?),
+        }
+    }
+
+    // Each association serves a single destination. A proxy may return the resolved
+    // address instead of the domain, so preserve the client's original FakeIP.
+    pub(crate) fn payload<'a>(pkt: &'a [u8], target: &TargetAddr) -> Option<&'a [u8]> {
+        if pkt.get(..3)? != [0, 0, 0] {
+            return None;
+        }
+        let offset = match pkt.get(3)? {
+            1 => {
+                if let TargetAddr::Ipv4(ip, _) = target {
+                    if pkt.get(4..8)? != ip.octets() {
+                        return None;
+                    }
+                }
+                8
+            }
+            3 => {
+                let end = 5 + *pkt.get(4)? as usize;
+                let TargetAddr::Domain(domain, _) = target else {
+                    return None;
+                };
+                if !pkt.get(5..end)?.eq_ignore_ascii_case(domain.as_bytes()) {
+                    return None;
+                }
+                end
+            }
+            4 if matches!(target, TargetAddr::Domain(..)) => 20,
+            _ => return None,
+        };
+        let port = match target {
+            TargetAddr::Domain(_, p) | TargetAddr::Ipv4(_, p) => *p,
+        };
+        if pkt.get(offset..offset + 2)? != port.to_be_bytes() {
+            return None;
+        }
+        pkt.get(offset + 2..)
     }
 
     /// Encapsulates a UDP payload into a SOCKS5 UDP request datagram (RSV=0, FRAG=0).

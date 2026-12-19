@@ -41,7 +41,7 @@ impl BackendClient {
     }
 
     pub fn shutdown_local(&self) {
-        self.local_controller.stop_hotspot();
+        self.rt.block_on(self.local_controller.stop_hotspot());
     }
 }
 

@@ -161,6 +161,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub fn resolved_proxy(&self) -> Option<ProxyProfile> {
+        if self.routing.auto_hook_system_proxy {
+            if let Some(profile) = crate::detect_windows_system_proxy() {
+                return Some(profile);
+            }
+        }
+        self.active_profile().cloned()
+    }
+
     pub fn active_profile(&self) -> Option<&ProxyProfile> {
         let id = self.active_profile_id.as_deref()?;
         self.profiles.iter().find(|p| p.id == id)

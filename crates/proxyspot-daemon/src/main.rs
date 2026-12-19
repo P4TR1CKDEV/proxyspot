@@ -57,7 +57,7 @@ fn run_service() -> Result<()> {
         if let Err(e) = run_ipc_server(Arc::clone(&controller), shutdown_rx).await {
             error!("IPC server exited with error: {}", e);
         }
-        controller.stop_hotspot();
+        controller.stop_hotspot().await;
     });
 
     let _ = status_handle.set_service_status(ServiceStatus {
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
         if let Err(e) = run_ipc_server(Arc::clone(&controller), shutdown_rx).await {
             error!("IPC server error: {}", e);
         }
-        controller.stop_hotspot();
+        controller.stop_hotspot().await;
     });
 
     Ok(())
