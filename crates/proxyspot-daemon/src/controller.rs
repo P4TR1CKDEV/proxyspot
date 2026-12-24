@@ -25,6 +25,8 @@ pub struct HotspotController {
     ap_interface_name: Arc<RwLock<Option<String>>>,
     ap_controller: Arc<Mutex<SoftApController>>,
     lifecycle: tokio::sync::Mutex<()>,
+    #[cfg(windows)]
+    meter: Mutex<Option<tokio::task::JoinHandle<()>>>,
     engine: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_tx: Arc<Mutex<Option<watch::Sender<bool>>>>,
 }
@@ -52,6 +54,7 @@ impl HotspotController {
         let devices_for_tick = devices.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
                 devices_for_tick.tick_rates();
@@ -70,6 +73,8 @@ impl HotspotController {
             ap_interface_name: Arc::new(RwLock::new(None)),
             ap_controller: Arc::new(Mutex::new(SoftApController::new())),
             lifecycle: Default::default(),
+            #[cfg(windows)]
+            meter: Default::default(),
             engine: Default::default(),
             shutdown_tx: Arc::new(Mutex::new(None)),
         }
@@ -204,36 +209,58 @@ impl HotspotController {
             ap_info.interface_name, ap_info.gateway_ip, ap_info.managed_by_tethering
         );
 
-        // Layer 2: Embedded DHCP+DNS (Wi-Fi Direct mode) OR live Windows Tethering client poller
+        #[cfg(windows)]
+        {
+            let devices = self.devices.clone();
+            let stop = shutdown_rx.clone();
+            let gateway = ap_info.gateway_ip;
+            *self.meter.lock() = Some(tokio::task::spawn_blocking(move || {
+                crate::windows_meter::run(gateway, devices, stop);
+            }));
+        }
+        // Refresh the client list and any station counters in the same sample.
         if ap_info.managed_by_tethering {
             #[cfg(target_os = "linux")]
             let interface = ap_info.interface_name.clone();
             let devices_poller = self.devices.clone();
             let mut poll_rx = shutdown_rx.clone();
             tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
+                    tokio::select! {
+                        _ = poll_rx.changed() => break,
+                        _ = interval.tick() => {}
+                    }
                     #[cfg(windows)]
                     let source = tunnel;
                     #[cfg(target_os = "linux")]
                     let source = interface.clone();
-                    let clients =
-                        tokio::task::spawn_blocking(move || poll_tethering_clients(source))
-                            .await
-                            .unwrap_or_default();
+                    // A transient query failure is not a disconnect. Keep session
+                    // totals and policies until a successful client list replaces them.
+                    let Ok(Ok(clients)) =
+                        tokio::task::spawn_blocking(move || poll_tethering_clients(source)).await
+                    else {
+                        continue;
+                    };
                     let tuples: Vec<([u8; 6], Ipv4Addr, String)> = clients
-                        .into_iter()
-                        .map(|c| (c.mac, c.ip, c.hostname))
+                        .iter()
+                        .map(|c| (c.mac, c.ip, c.hostname.clone()))
                         .collect();
                     if *poll_rx.borrow() {
                         break;
                     }
                     devices_poller.sync_active_clients(&tuples);
-
-                    tokio::select! {
-                        _ = poll_rx.changed() => {
-                            if *poll_rx.borrow() { break; }
+                    #[cfg(target_os = "linux")]
+                    for client in clients {
+                        if let Some((down, up)) = client.bytes {
+                            devices_poller.station_sample(
+                                client.ip,
+                                down,
+                                up,
+                                std::time::Instant::now(),
+                            );
                         }
-                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                     }
                 }
             });
@@ -276,6 +303,13 @@ impl HotspotController {
         self.ap_controller.lock().stop();
         if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(true);
+        }
+        #[cfg(windows)]
+        {
+            let meter = self.meter.lock().take();
+            if let Some(worker) = meter {
+                let _ = worker.await;
+            }
         }
         let engine = self.engine.lock().take();
         if let Some(task) = engine {

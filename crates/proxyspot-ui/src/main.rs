@@ -4,6 +4,9 @@
 mod backend;
 mod qr;
 mod tray;
+#[cfg(windows)]
+#[path = "../../window_bar.rs"]
+mod window_bar;
 
 use backend::BackendClient;
 use eframe::egui::{self, Color32, Margin, RichText, Rounding, Stroke, Vec2};
@@ -370,10 +373,13 @@ impl eframe::App for ProxySpotApp {
             }
         }
 
-        if self.last_poll.elapsed() >= Duration::from_secs(1) {
+        if self.last_poll.elapsed() >= Duration::from_millis(480) {
             self.refresh_status();
         }
-        ctx.request_repaint_after(Duration::from_millis(400));
+        ctx.request_repaint_after(Duration::from_millis(250));
+
+        #[cfg(windows)]
+        window_bar::show(ctx, "ProxySpot", true, self.tray.is_some());
 
         // Left Sidebar Navigation
         egui::SidePanel::left("sidebar")
@@ -388,7 +394,7 @@ impl eframe::App for ProxySpotApp {
             .show(ctx, |ui| {
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("ProxySpot")
+                    RichText::new(if cfg!(windows) { "Hotspot" } else { "ProxySpot" })
                         .size(22.0)
                         .strong()
                         .color(ACCENT_EMERALD_BRIGHT),
@@ -1002,10 +1008,17 @@ impl ProxySpotApp {
 
     fn ui_devices(&mut self, ui: &mut egui::Ui) {
         card_frame().show(ui, |ui| {
-            ui.label(RichText::new("Connected Devices").size(16.0).strong());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Connected Devices").size(16.0).strong());
+                if !self.status.devices.is_empty() {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Updates every second").size(11.5).color(TEXT_MUTED));
+                    });
+                }
+            });
             ui.label(
                 RichText::new(
-                    "Control each connected device individually: route Through Proxy, Direct Bypass, or Block.",
+                    "Live speeds and session totals for each connected device.",
                 )
                 .size(12.0)
                 .color(TEXT_MUTED),
@@ -1030,49 +1043,63 @@ impl ProxySpotApp {
                     .rounding(Rounding::same(8.0))
                     .inner_margin(Margin::symmetric(12.0, 10.0))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&dev.hostname).strong().size(14.0));
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}  |  {}  |  Down {}  Up {}",
-                                        dev.ip,
-                                        dev.mac,
-                                        DeviceInfo::format_rate(dev.rx_bps),
-                                        DeviceInfo::format_rate(dev.tx_bps)
-                                    ))
-                                    .size(11.5)
-                                    .color(TEXT_MUTED),
-                                );
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    for (pol, label, active_col) in [
-                                        (RoutingPolicy::Block, "Block", ACCENT_ROSE),
-                                        (RoutingPolicy::Direct, "Direct", ACCENT_AMBER),
-                                        (RoutingPolicy::Proxy, "Proxy", ACCENT_EMERALD),
-                                    ] {
-                                        let selected = dev.policy == pol;
-                                        let btn = egui::Button::new(
-                                            RichText::new(label).color(if selected {
-                                                Color32::WHITE
-                                            } else {
-                                                TEXT_MUTED
-                                            }),
-                                        )
-                                        .fill(if selected {
-                                            active_col
-                                        } else {
-                                            Color32::from_rgb(30, 41, 59)
-                                        });
-                                        if ui.add(btn).clicked() && !selected {
-                                            policy_change = Some((dev.ip, pol));
-                                        }
-                                    }
-                                },
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            let name = if dev.hostname.is_empty() {
+                                "Connected device"
+                            } else {
+                                dev.hostname.as_str()
+                            };
+                            ui.label(RichText::new(name).strong().size(14.0));
+                            ui.label(RichText::new(format!("{}   {}",dev.ip, dev.mac)).size(11.5).color(TEXT_MUTED));
+                        });
+                        ui.add_space(4.0);
+                        ui.columns(2, |cols| {
+                            traffic_stat(
+                                &mut cols[0], "Download", dev.rx_bps, dev.rx_bytes,
+                                dev.traffic_available, ACCENT_EMERALD_BRIGHT,
+                            );
+                            traffic_stat(
+                                &mut cols[1], "Upload", dev.tx_bps, dev.tx_bytes,
+                                dev.traffic_available, ACCENT_SKY,
                             );
                         });
+                        if !dev.traffic_available {
+                            ui.label(RichText::new("Waiting for device counters").size(11.5).color(ACCENT_AMBER));
+                        }
+                        if self.status.config.routing.share_mode == ShareMode::Proxy {
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Routing").size(12.0).color(TEXT_MUTED));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        for (pol, label, active_col) in [
+                                            (RoutingPolicy::Block, "Block", ACCENT_ROSE),
+                                            (RoutingPolicy::Direct, "Direct", ACCENT_AMBER),
+                                            (RoutingPolicy::Proxy, "Proxy", ACCENT_EMERALD),
+                                        ] {
+                                            let selected = dev.policy == pol;
+                                            let btn = egui::Button::new(
+                                                RichText::new(label).color(if selected {
+                                                    Color32::WHITE
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                            )
+                                            .fill(if selected {
+                                                active_col
+                                            } else {
+                                                Color32::from_rgb(30, 41, 59)
+                                            });
+                                            if ui.add(btn).clicked() && !selected {
+                                                policy_change = Some((dev.ip, pol));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                        }
                     });
                 ui.add_space(6.0);
             }
@@ -1222,6 +1249,42 @@ impl ProxySpotApp {
     }
 }
 
+fn traffic_stat(
+    ui: &mut egui::Ui,
+    label: &str,
+    rate: u64,
+    bytes: u64,
+    available: bool,
+    color: Color32,
+) {
+    let speed = if available {
+        DeviceInfo::format_rate(rate)
+    } else {
+        "--".into()
+    };
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+        let c = rect.center();
+        let d = if label == "Download" { 1.0 } else { -1.0 };
+        let stroke = Stroke::new(1.7_f32, color);
+        let tip = c + egui::vec2(0., 5. * d);
+        let painter = ui.painter();
+        painter.line_segment([c - egui::vec2(0., 5. * d), tip], stroke);
+        for x in [-4., 4.] {
+            painter.line_segment([tip, c + egui::vec2(x, d)], stroke);
+        }
+        ui.label(RichText::new(label).size(12.).color(TEXT_MUTED));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(speed).size(18.).strong().color(color));
+        ui.label(
+            RichText::new(format!("{} total", format_bytes(bytes)))
+                .size(11.5)
+                .color(TEXT_MUTED),
+        );
+    });
+}
+
 fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * 1024.0;
@@ -1250,8 +1313,9 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 610.0])
-            .with_min_inner_size([780.0, 520.0])
+            .with_decorations(!cfg!(windows))
+            .with_inner_size([940.0, 685.0])
+            .with_min_inner_size([780.0, 550.0])
             .with_title("ProxySpot — Zero-Config Transparent Proxy Hotspot"),
         ..Default::default()
     };

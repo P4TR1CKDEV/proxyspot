@@ -1,5 +1,9 @@
 #![cfg_attr(all(windows,not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+#[path = "../../window_bar.rs"]
+mod window_bar;
+
 #[cfg(not(windows))]
 fn main() {
     eprintln!("On Linux install the ProxySpot system package.");
@@ -177,6 +181,7 @@ impl SetupApp {
 
 impl eframe::App for SetupApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        super::window_bar::show(ctx, if self.uninstall_mode {"Uninstall ProxySpot"} else {"ProxySpot Setup"}, false, false);
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -362,7 +367,8 @@ pub fn run() -> eframe::Result<()> {
     let uninstall_mode = std::env::args().any(|a| a == "--uninstall");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 380.0])
+            .with_decorations(false)
+            .with_inner_size([520.0, 438.0])
             .with_resizable(false)
             .with_title(if uninstall_mode {
                 "Uninstall ProxySpot"

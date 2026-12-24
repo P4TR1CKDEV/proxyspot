@@ -63,7 +63,9 @@ Grab either the **1-Click Installer** or the **Single-File Standalone `.exe`** f
 
 - **Windows Mobile Hotspot** shares the Wintun connection in proxy mode. If Windows cannot share that profile, startup reports an error. Only normal mode uses the Wi-Fi Direct fallback.
 - **IPv4 proxying** uses FakeIP DNS, HTTP CONNECT or SOCKS5 for TCP, and SOCKS5 UDP ASSOCIATE for UDP. The relay must use the proxy's IPv4 address or advertise `0.0.0.0`. Enable **Block QUIC** to drop UDP/443.
-- **Traffic counters** include traffic translated by Windows Internet Connection Sharing (ICS). When ICS hides the original client IP, ProxySpot cannot attribute those bytes or apply individual device policies.
+- **Windows controls** include hide to tray, minimize, maximize/restore and close. Double-click the title bar to toggle maximization or drag an edge to resize.
+- **Live usage** on the Devices page shows downloads and uploads per client every second, plus totals since that client connected. Windows uses the private hotspot adapter's IPv4 headers before address translation. The app does not save packets. Linux uses Wi-Fi station byte counters. These measurements include network overhead and can differ from the size of a downloaded file.
+- If the OS cannot provide interface counters, ProxySpot uses identifiable proxy traffic when available. A dash means no reading is available. Zero means no measured traffic in the last interval. Windows ICS can still limit per-device routing policy enforcement.
 - **Updates** use the selected proxy for both release checks and downloads. Selecting a profile manually turns off Windows proxy preference.
 
 ## Verify proxy sharing on a phone

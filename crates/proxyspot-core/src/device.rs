@@ -23,6 +23,9 @@ pub struct DeviceInfo {
     pub mac: String,
     pub hostname: String,
     pub policy: RoutingPolicy,
+    /// Rates are measured from the client's perspective (download, upload).
+    #[serde(default)]
+    pub traffic_available: bool,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub rx_bps: u64,

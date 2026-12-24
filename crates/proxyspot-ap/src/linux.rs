@@ -20,6 +20,7 @@ pub struct TetheringClientInfo {
     pub mac: [u8; 6],
     pub ip: Ipv4Addr,
     pub hostname: String,
+    pub bytes: Option<(u64, u64)>,
 }
 
 fn output(tool: &str, args: &[&str]) -> Result<String> {
@@ -172,9 +173,24 @@ impl Drop for SoftApController {
 }
 
 fn clients(neighbors: &str, stations: &str) -> Vec<TetheringClientInfo> {
-    let connected: Vec<_> = stations
-        .lines()
-        .filter_map(|l| l.strip_prefix("Station ")?.split_whitespace().next())
+    // iw reports from the AP perspective. AP transmit is client download.
+    let connected: std::collections::HashMap<_, _> = stations
+        .split("Station ")
+        .skip(1)
+        .filter_map(|block| {
+            let mac = block.split_whitespace().next()?;
+            let read = |field: &str| -> Option<u64> {
+                block.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix(field)?
+                        .split_whitespace()
+                        .next()?
+                        .parse()
+                        .ok()
+                })
+            };
+            Some((mac, read("tx bytes:").zip(read("rx bytes:"))))
+        })
         .collect();
     neighbors
         .lines()
@@ -183,9 +199,7 @@ fn clients(neighbors: &str, stations: &str) -> Vec<TetheringClientInfo> {
             let ip = parts.next()?.parse().ok()?;
             parts.find(|s| *s == "lladdr")?;
             let addr = parts.next()?;
-            if !connected.contains(&addr) {
-                return None;
-            }
+            let bytes = *connected.get(addr)?;
             let mac = addr
                 .split(':')
                 .map(|s| u8::from_str_radix(s, 16))
@@ -197,14 +211,15 @@ fn clients(neighbors: &str, stations: &str) -> Vec<TetheringClientInfo> {
                 ip,
                 mac,
                 hostname: String::new(),
+                bytes,
             })
         })
         .collect()
 }
-pub fn poll_tethering_clients(nic: String) -> Vec<TetheringClientInfo> {
-    let neigh = output("ip", &["-4", "neigh", "show", "dev", &nic]).unwrap_or_default();
-    let stations = output("iw", &["dev", &nic, "station", "dump"]).unwrap_or_default();
-    clients(&neigh, &stations)
+pub fn poll_tethering_clients(nic: String) -> Result<Vec<TetheringClientInfo>> {
+    let neigh = output("ip", &["-4", "neigh", "show", "dev", &nic])?;
+    let stations = output("iw", &["dev", &nic, "station", "dump"])?;
+    Ok(clients(&neigh, &stations))
 }
 pub fn run_diagnostics() -> DiagnosticsReport {
     let adapters = wifi().unwrap_or_default();
@@ -277,8 +292,9 @@ mod tests {
     use super::*;
     #[test]
     fn ignores_stale_neighbors() {
-        let devices=clients("10.88.0.2 lladdr 10:22:33:44:55:66 REACHABLE\n10.88.0.3 lladdr 22:33:44:55:66:77 STALE","Station 10:22:33:44:55:66 (on wlan1)");
+        let devices=clients("10.88.0.2 lladdr 10:22:33:44:55:66 REACHABLE\n10.88.0.3 lladdr 22:33:44:55:66:77 STALE","Station 10:22:33:44:55:66 (on wlan1)\n    rx bytes: 1200\n    tx bytes: 9800");
         assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].bytes, Some((9800, 1200)));
         assert_eq!(devices[0].mac, [16, 34, 51, 68, 85, 102]);
     }
     #[test]

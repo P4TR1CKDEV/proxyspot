@@ -154,9 +154,9 @@ pub fn configure_ap_interface(
 /// Locates the active Microsoft Wi-Fi Direct Virtual Adapter name (e.g., `Local Area Connection* 12`).
 pub fn find_wifi_direct_interface_name() -> Option<String> {
     let ps_script = r#"
-        $a = Get-NetAdapter -ErrorAction SilentlyContinue |
+        $a = Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
             Where-Object { $_.InterfaceDescription -like '*Microsoft Wi-Fi Direct Virtual Adapter*' } |
-            Sort-Object -Property Status |
+            Sort-Object -Property @{Expression={ $_.Status -eq 'Up' };Descending=$true} |
             Select-Object -First 1 -ExpandProperty Name
         if ($a) { Write-Output $a }
     "#;
@@ -171,4 +171,16 @@ pub fn find_wifi_direct_interface_name() -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Query only the active Wi-Fi Direct adapter. Windows can use a non-default ICS subnet.
+pub fn hotspot_gateway() -> Option<Ipv4Addr> {
+    let script=r#"
+        Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue |
+          Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -like '*Microsoft Wi-Fi Direct Virtual Adapter*' } |
+          ForEach-Object { Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue } |
+          Where-Object { $_.IPAddress -notlike '169.254.*' } |
+          Select-Object -First 1 -ExpandProperty IPAddress
+    "#;
+    run_cmd("powershell",&["-NoProfile","-NonInteractive","-Command",script]).ok()?.trim().parse().ok()
 }
